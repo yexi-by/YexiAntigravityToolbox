@@ -4,6 +4,7 @@ pub mod dict;
 pub mod integrity;
 pub mod js_ui;
 pub mod locate;
+pub mod lossless;
 pub mod ls_hook;
 pub mod patcher;
 pub mod util;

@@ -6,11 +6,13 @@ use oxc_ast_visit::walk;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-pub const HOOK_MODULE_PATH: &str = "dist/antigravity-zh.js";
-pub const HOOK_MARKER: &str = "/*antigravity-zh*/";
+pub const HOOK_MODULE_PATH: &str = "dist/yexi-antigravity-toolbox.js";
+pub const LEGACY_HOOK_MODULE_PATH: &str = "dist/antigravity-zh.js";
+pub const HOOK_MARKER: &str = "/*yexi-antigravity-toolbox*/";
+pub const LEGACY_HOOK_MARKER: &str = "/*antigravity-zh*/";
 
-/// Pure CommonJS helper injected into `app.asar` as `dist/antigravity-zh.js`.
-/// Appends `--web_bundle_path=<resources>/antigravity-zh/web` only when the bundle
+/// Pure CommonJS helper injected into `app.asar` as `dist/yexi-antigravity-toolbox.js`.
+/// Appends `--web_bundle_path=<resources>/yexi-antigravity-toolbox/web` only when the bundle
 /// exists and matches the current `language_server.exe` (fast stat check + SHA-256 fallback).
 pub fn hook_module_source() -> String {
     r#""use strict";
@@ -55,7 +57,7 @@ function serverMatches(serverBinary, meta) {
 function attachWebBundle(args, serverBinary) {
   try {
     if (!Array.isArray(args) || hasWebBundleFlag(args)) return;
-    const rootDir = path.join(process.resourcesPath, "antigravity-zh");
+    const rootDir = path.join(process.resourcesPath, "yexi-antigravity-toolbox");
     const metaPath = path.join(rootDir, "meta.json");
     const webDir = path.join(rootDir, "web");
     if (!fs.existsSync(metaPath) || !fs.existsSync(path.join(webDir, "index.html"))) {
@@ -77,8 +79,8 @@ module.exports = { attachWebBundle };
 /// Locate the language server startup `args = [ ...baseLsArgs(...), ... ]` declaration
 /// in `dist/languageServer.js` via AST and insert the single guarded hook call after it.
 pub fn attach_to_language_server_js(source: &str) -> Result<String> {
-    if source.contains(HOOK_MARKER) {
-        bail!("dist/languageServer.js 已包含汉化加载钩子，请先基于原版备份恢复");
+    if source.contains(HOOK_MARKER) || source.contains(LEGACY_HOOK_MARKER) {
+        bail!("dist/languageServer.js 已包含前端覆写钩子，请先基于原版备份恢复");
     }
 
     let allocator = Allocator::default();
@@ -107,7 +109,7 @@ pub fn attach_to_language_server_js(source: &str) -> Result<String> {
         "true"
     };
     let snippet = format!(
-        "\n{HOOK_MARKER}if({guard}){{require(\"./antigravity-zh.js\").attachWebBundle({},exports.LS_BINARY);}}",
+        "\n{HOOK_MARKER}if({guard}){{require(\"./yexi-antigravity-toolbox.js\").attachWebBundle({},exports.LS_BINARY);}}",
         hit.var_name
     );
 
@@ -116,7 +118,6 @@ pub fn attach_to_language_server_js(source: &str) -> Result<String> {
     out.push_str(&snippet);
     out.push_str(&source[hit.insert_offset..]);
 
-    // Re-parse to guarantee zero syntax issues.
     let verify_alloc = Allocator::default();
     let check = Parser::new(&verify_alloc, &out, SourceType::cjs()).parse();
     if check.fatal_error || !check.diagnostics.is_empty() {
@@ -213,9 +214,9 @@ function start({ wsl }) {
 "#;
         let patched = attach_to_language_server_js(sample).unwrap();
         assert!(patched.contains(HOOK_MARKER));
+        assert!(patched.contains("yexi-antigravity-toolbox.js"));
         assert!(patched.contains("attachWebBundle(args,exports.LS_BINARY)"));
         assert!(patched.find("attachWebBundle").unwrap() < patched.find("if (wsl)").unwrap());
-        // Refuses double attach
         assert!(attach_to_language_server_js(&patched).is_err());
     }
 }

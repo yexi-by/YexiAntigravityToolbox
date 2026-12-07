@@ -65,26 +65,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "antigravity-chinese"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "flate2",
- "indexmap",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_span",
- "serde",
- "serde_json",
- "sha2",
- "windows-sys 0.101.0",
- "zip",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1141,6 +1121,26 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "yexi-antigravity-toolbox"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "indexmap",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-sys 0.101.0",
+ "zip",
+]
 
 [[package]]
 name = "yoke"

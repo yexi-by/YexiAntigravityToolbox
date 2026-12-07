@@ -1,24 +1,25 @@
 # 项目维护约定
 
-Antigravity App 的 Windows x64 离线静态汉化 CLI 工具（Rust Edition 2024，MIT 协议）。
+**yexi 个人反重力工具箱（YexiAntigravityToolbox）**——Antigravity App 的 Windows x64 离线静态工具箱（Rust Edition 2024，MIT 协议），集成简体中文汉化与图片无损粘贴。
 
 ## 核心原则
 
-- **只改已确认的界面显示位**：基于 `oxc_parser` AST 精确提取和按字节区间回写；内部标识、枚举值、协议字段、条件比较、代码、终端、用户内容和第三方网页保持原样，不做全局字符串替换或模糊匹配。
+- **纯 Rust 单文件实现**：全部功能在 Rust 仓内用原生代码与 `oxc_parser` AST 实现，不引入 Python/PowerShell/VBS 运行时包装脚本或后台常驻进程。
+- **只改已确认的 AST 位点**：汉化仅修改已确认的界面显示位；无损粘贴前端仅改写 `1048576 / 1024` 全图压缩调用（不动 `320px` 缩略图与 SVG 转 PNG），后端仅原地修改唯一匹配的 32 字节 `DefaultCompressConfig`（不修改文件长度）。
 - **回写后必做语法复验**：每个修改过的 JS 文件写入磁盘前必须经 `oxc_parser` 重新解析且零语法错误。
-- **保留专有名词**：品牌、产品、模型名、快捷键、CLI 标志及无成熟中文译法的术语保留原文；通用操作词与界面说明使用自然、简洁、一致的简体中文。
-- **人工/模型直接维护词库**：词库位于 `dict/zh-CN.json`（`exact` / `templates` / `contextual` / `skip`），直接提取增量文案并审校合入，不接入外部机翻流水线。
+- **统一前端覆写不冲突**：汉化与无损粘贴共用 `resources/yexi-antigravity-toolbox/web`（通过 `language_server.exe --web_bundle_path` 挂载）；先写入后端 32 字节再计算 `meta.json` 中的 `server_sha256` 与 `mtimeMs`。
+- **人工/模型直接维护词库**：词库位于 `dict/zh-CN.json`（`exact` / `templates` / `contextual` / `skip`），保留品牌/模型名/快捷键/技术术语原文，直接提取增量文案并审校合入，不接入外部机翻流水线。
 - **协议干净**：本项目为 MIT 协议，严禁复制 GPL 等不兼容协议项目的代码或词库。
 - **安全验证**：测试补丁必须使用隔离副本，不直接强杀或污染正在运行的宿主实例。
-- **文档边界**：`README.md` 只写用途、下载、使用与说明，不写内部调试细节或本机私人路径。
 
 ## 常用命令
 
 ```powershell
-# 运行单元测试
+# 运行单元测试与集成测试
 cargo test
+cargo clippy --all-targets -- -D warnings
 
-# 检查当前安装状态与词库覆盖率
+# 检查当前安装状态、词库覆盖率与无损位点
 cargo run -- status
 cargo run -- verify
 

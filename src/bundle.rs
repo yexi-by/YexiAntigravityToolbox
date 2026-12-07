@@ -128,11 +128,15 @@ impl EmbeddedWebBundle {
     }
 }
 
-/// Update `<html lang="en">` to `zh-CN` and append a short version query parameter
+/// Optionally update `<html lang="en">` to `zh-CN` and append a short version query parameter
 /// to `/main.js` so Chromium never serves a stale cached script.
-pub fn patch_index_html(html: &str, main_js_hash: &str) -> String {
+pub fn patch_index_html(html: &str, main_js_hash: &str, set_zh_lang: bool) -> String {
     let tag = &main_js_hash[..main_js_hash.len().min(12)];
-    let mut out = html.replacen("<html lang=\"en\">", "<html lang=\"zh-CN\">", 1);
+    let mut out = if set_zh_lang {
+        html.replacen("<html lang=\"en\">", "<html lang=\"zh-CN\">", 1)
+    } else {
+        html.to_string()
+    };
     let script_needle = "src=\"/main.js\"";
     if out.contains(script_needle) {
         out = out.replacen(script_needle, &format!("src=\"/main.js?v={tag}\""), 1);
@@ -195,8 +199,19 @@ mod tests {
 
         let bundle = EmbeddedWebBundle::from_binary(&bin).unwrap();
         assert_eq!(bundle.read_text("main.js").unwrap(), "console.log('hi');");
-        let patched_html = patch_index_html(&bundle.read_text("index.html").unwrap(), "0123456789abcdef");
+        let patched_html = patch_index_html(
+            &bundle.read_text("index.html").unwrap(),
+            "0123456789abcdef",
+            true,
+        );
         assert!(patched_html.contains("lang=\"zh-CN\""));
         assert!(patched_html.contains("/main.js?v=0123456789ab"));
+        let keep_en = patch_index_html(
+            &bundle.read_text("index.html").unwrap(),
+            "0123456789abcdef",
+            false,
+        );
+        assert!(keep_en.contains("lang=\"en\""));
+        assert!(keep_en.contains("/main.js?v=0123456789ab"));
     }
 }

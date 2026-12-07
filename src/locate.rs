@@ -1,11 +1,15 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::asar::AsarArchive;
+
+pub const OVERRIDE_DIR_NAME: &str = "yexi-antigravity-toolbox";
+pub const LEGACY_OVERRIDE_DIR_NAME: &str = "antigravity-zh";
 
 #[derive(Debug, Clone)]
 pub struct Installation {
@@ -20,7 +24,6 @@ impl Installation {
     pub fn from_root(root: impl AsRef<Path>) -> Result<Self> {
         let root = fs::canonicalize(root.as_ref())
             .unwrap_or_else(|_| root.as_ref().to_path_buf());
-        // Strip Windows verbatim prefix `\\?\` for cleaner paths passed to CLI tools and Node.
         let root = strip_verbatim_prefix(root);
         let executable = root.join("Antigravity.exe");
         let asar = root.join("resources").join("app.asar");
@@ -57,13 +60,15 @@ impl Installation {
                 return Self::from_root(&candidate);
             }
         }
-        bail!(
-            "未能自动检测到 Antigravity 安装目录，请使用 --app-dir <目录> 手动指定"
-        )
+        bail!("未能自动检测到 Antigravity 安装目录，请使用 --app-dir <目录> 手动指定")
     }
 
     pub fn override_root(&self) -> PathBuf {
-        self.root.join("resources").join("antigravity-zh")
+        self.root.join("resources").join(OVERRIDE_DIR_NAME)
+    }
+
+    pub fn legacy_override_root(&self) -> PathBuf {
+        self.root.join("resources").join(LEGACY_OVERRIDE_DIR_NAME)
     }
 
     pub fn override_web_dir(&self) -> PathBuf {
@@ -77,16 +82,33 @@ impl Installation {
     pub fn running_pids(&self) -> Vec<u32> {
         find_running_pids_under(&self.root)
     }
+
+    pub fn launch_detached(&self) -> Result<()> {
+        let mut cmd = Command::new(&self.executable);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+        cmd.spawn()
+            .with_context(|| format!("启动 {} 失败", self.executable.display()))?;
+        Ok(())
+    }
 }
 
 pub fn default_data_root() -> Result<PathBuf> {
     if let Ok(local) = env::var("LOCALAPPDATA")
         && !local.trim().is_empty()
     {
-        return Ok(PathBuf::from(local).join("AntigravityChinese"));
+        return Ok(PathBuf::from(local).join("YexiAntigravityToolbox"));
     }
     if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        return Ok(PathBuf::from(home).join(".antigravity-chinese"));
+        return Ok(PathBuf::from(home).join(".yexi-antigravity-toolbox"));
     }
     bail!("无法确定本地备份目录（LOCALAPPDATA 未设置）")
 }
@@ -223,7 +245,7 @@ pub fn init_console() {
 #[cfg(not(windows))]
 pub fn init_console() {}
 
-/// Gracefully terminate Antigravity processes rooted in `install.root` when explicitly requested.
+/// Terminate Antigravity processes rooted in `install.root` when explicitly requested.
 pub fn stop_running_processes(install: &Installation) -> Result<()> {
     let pids = install.running_pids();
     if pids.is_empty() {

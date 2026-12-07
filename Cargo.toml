@@ -1,12 +1,12 @@
 [package]
-name = "antigravity-chinese"
+name = "yexi-antigravity-toolbox"
 version = "1.0.0"
 edition = "2024"
 license = "MIT"
-description = "Antigravity App Windows x64 离线简体中文静态汉化工具"
+description = "yexi 个人反重力工具箱 — Antigravity App Windows x64 离线静态汉化与无损粘贴工具"
 
 [[bin]]
-name = "AntigravityChinese"
+name = "YexiAntigravityToolbox"
 path = "src/main.rs"
 
 [dependencies]
