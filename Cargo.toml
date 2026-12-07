@@ -1,0 +1,46 @@
+[package]
+name = "antigravity-chinese"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Antigravity App Windows x64 离线简体中文静态汉化工具"
+
+[[bin]]
+name = "AntigravityChinese"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+flate2 = "1.1"
+indexmap = { version = "2.14", features = ["serde"] }
+oxc_allocator = "0.161"
+oxc_ast = "0.161"
+oxc_ast_visit = "0.161"
+oxc_parser = "0.161"
+oxc_span = "0.161"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.11"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+flate2 = "1.1"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

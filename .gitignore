@@ -1,7 +1,4 @@
-**/bin/
-**/obj/
-.local/
-release/
-work/
-*.user
-*.tmp
+/target
+/.local
+/*.log
+/*.tmp

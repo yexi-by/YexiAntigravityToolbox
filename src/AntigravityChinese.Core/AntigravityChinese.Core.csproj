@@ -1,4 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework></PropertyGroup>
-  <ItemGroup><PackageReference Include="Acornima" Version="[1.8.0]" /></ItemGroup>
-</Project>

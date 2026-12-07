@@ -1,0 +1,277 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use crate::asar::AsarArchive;
+
+#[derive(Debug, Clone)]
+pub struct Installation {
+    pub root: PathBuf,
+    pub executable: PathBuf,
+    pub asar: PathBuf,
+    pub server: PathBuf,
+    pub version: String,
+}
+
+impl Installation {
+    pub fn from_root(root: impl AsRef<Path>) -> Result<Self> {
+        let root = fs::canonicalize(root.as_ref())
+            .unwrap_or_else(|_| root.as_ref().to_path_buf());
+        // Strip Windows verbatim prefix `\\?\` for cleaner paths passed to CLI tools and Node.
+        let root = strip_verbatim_prefix(root);
+        let executable = root.join("Antigravity.exe");
+        let asar = root.join("resources").join("app.asar");
+        let server = root.join("resources").join("bin").join("language_server.exe");
+
+        if !executable.is_file() {
+            bail!("未在 {} 找到 Antigravity.exe", root.display());
+        }
+        if !asar.is_file() {
+            bail!("未在 {} 找到 resources\\app.asar", root.display());
+        }
+        if !server.is_file() {
+            bail!("未在 {} 找到 resources\\bin\\language_server.exe", root.display());
+        }
+
+        let version = read_version(&root, &asar).unwrap_or_else(|| "unknown".into());
+        Ok(Self {
+            root,
+            executable,
+            asar,
+            server,
+            version,
+        })
+    }
+
+    pub fn detect(explicit: Option<&Path>) -> Result<Self> {
+        if let Some(dir) = explicit {
+            return Self::from_root(dir);
+        }
+        for candidate in candidate_roots() {
+            if candidate.join("Antigravity.exe").is_file()
+                && candidate.join("resources").join("app.asar").is_file()
+            {
+                return Self::from_root(&candidate);
+            }
+        }
+        bail!(
+            "未能自动检测到 Antigravity 安装目录，请使用 --app-dir <目录> 手动指定"
+        )
+    }
+
+    pub fn override_root(&self) -> PathBuf {
+        self.root.join("resources").join("antigravity-zh")
+    }
+
+    pub fn override_web_dir(&self) -> PathBuf {
+        self.override_root().join("web")
+    }
+
+    pub fn override_meta_path(&self) -> PathBuf {
+        self.override_root().join("meta.json")
+    }
+
+    pub fn running_pids(&self) -> Vec<u32> {
+        find_running_pids_under(&self.root)
+    }
+}
+
+pub fn default_data_root() -> Result<PathBuf> {
+    if let Ok(local) = env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return Ok(PathBuf::from(local).join("AntigravityChinese"));
+    }
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        return Ok(PathBuf::from(home).join(".antigravity-chinese"));
+    }
+    bail!("无法确定本地备份目录（LOCALAPPDATA 未设置）")
+}
+
+fn candidate_roots() -> Vec<PathBuf> {
+    let mut list = Vec::new();
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(&local).join("Programs");
+        list.push(base.join("antigravity"));
+        list.push(base.join("Antigravity"));
+    }
+    if let Ok(pf) = env::var("ProgramFiles") {
+        list.push(PathBuf::from(&pf).join("Antigravity"));
+        list.push(PathBuf::from(&pf).join("antigravity"));
+    }
+    list
+}
+
+fn read_version(root: &Path, asar_path: &Path) -> Option<String> {
+    if let Ok(asar) = AsarArchive::open(asar_path)
+        && let Ok(pkg) = asar.read_text("package.json")
+        && let Ok(val) = serde_json::from_str::<Value>(&pkg)
+        && let Some(ver) = val
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(ver.to_string());
+    }
+    let ver_file = root.join("version");
+    if let Ok(text) = fs::read_to_string(&ver_file) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 32 {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(windows)]
+fn find_running_pids_under(root: &Path) -> Vec<u32> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let norm_root = root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+        + "\\";
+    let mut pids = Vec::new();
+    let self_pid = std::process::id();
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return pids;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snap, &mut entry) != 0 {
+            let mut buf = vec![0u16; 1024];
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid != 0 && pid != self_pid {
+                    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !handle.is_null() {
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                            let img = OsString::from_wide(&buf[..len as usize])
+                                .to_string_lossy()
+                                .to_ascii_lowercase();
+                            if img.starts_with(&norm_root) {
+                                pids.push(pid);
+                            }
+                        }
+                        CloseHandle(handle);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    pids
+}
+
+#[cfg(not(windows))]
+fn find_running_pids_under(_root: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
+/// Enable UTF-8 console output on Windows so double-clicking under legacy conhost renders Chinese properly.
+#[cfg(windows)]
+pub fn init_console() {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+    };
+    unsafe {
+        SetConsoleOutputCP(65001);
+        SetConsoleCP(65001);
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !stdout.is_null() {
+            let mut mode = 0u32;
+            if GetConsoleMode(stdout, &mut mode) != 0 {
+                let _ = SetConsoleMode(stdout, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn init_console() {}
+
+/// Gracefully terminate Antigravity processes rooted in `install.root` when explicitly requested.
+pub fn stop_running_processes(install: &Installation) -> Result<()> {
+    let pids = install.running_pids();
+    if pids.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+
+        for pid in &pids {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, *pid);
+                if !h.is_null() {
+                    let _ = TerminateProcess(h, 0);
+                    CloseHandle(h);
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if install.running_pids().is_empty() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        let remaining = install.running_pids();
+        if !remaining.is_empty() {
+            bail!(
+                "仍有 Antigravity 进程未退出（PID: {:?}），请手动关闭后重试",
+                remaining
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn file_mtime_ms(path: &Path) -> Result<(u64, f64)> {
+    let meta = fs::metadata(path).with_context(|| format!("无法读取文件信息：{}", path.display()))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    Ok((meta.len(), mtime))
+}
