@@ -1,6 +1,7 @@
 pub mod asar;
 pub mod bundle;
 pub mod dict;
+pub mod dynamic_zh;
 pub mod integrity;
 pub mod js_ui;
 pub mod locate;

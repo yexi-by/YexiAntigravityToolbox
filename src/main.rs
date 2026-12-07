@@ -279,6 +279,10 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
                 rep.unused_exact, rep.unused_templates
             );
             println!(
+                "动态 RPC：RPC 包装 {} 处，远端配置 {} 处（动态词条 {} 条）",
+                rep.dynamic_zh.rpc_sites, rep.dynamic_zh.p4k_sites, rep.dynamic_zh.entries
+            );
+            println!(
                 "无损前端：fileSites={}，dataUrlSites={}{}",
                 rep.lossless_ui.file_sites,
                 rep.lossless_ui.data_url_sites,
@@ -561,11 +565,12 @@ fn print_status_card(st: &patcher::StatusReport, dict: &Dictionary) {
     println!("安装目录：{}", st.root);
     println!("当前版本：{}", st.app_version);
     println!(
-        "内置词库：适配 {}（{} 条：精确 {} / 模板 {}）",
+        "内置词库：适配 {}（{} 条：精确 {} / 模板 {} / 动态 {}）",
         dict.target_version,
         dict.total_entries(),
         dict.exact.len(),
-        dict.templates.len()
+        dict.templates.len(),
+        dict.dynamic.len()
     );
     println!("当前状态：{state_label}");
     if let Some(ref rec) = st.active_receipt {
@@ -600,11 +605,12 @@ fn print_apply_summary(sum: &patcher::ApplySummary) {
     println!("{prefix} Antigravity {} 补丁处理完成：", sum.app_version);
     if sum.zh_enabled {
         println!(
-            "  中文汉化：桌面 {} 个脚本（{} 处），前端 {} 处（未译 {}）",
+            "  中文汉化：桌面 {} 个脚本（{} 处），前端 {} 处（未译 {}），动态 RPC {} 处",
             sum.desktop_files_changed,
             sum.desktop_translated,
             sum.web_translated,
-            sum.web_untranslated
+            sum.web_untranslated,
+            sum.dynamic_zh.total_sites()
         );
     } else {
         println!("  中文汉化：未启用（保持英文界面）");

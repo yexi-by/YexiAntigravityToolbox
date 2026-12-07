@@ -24,6 +24,10 @@ pub struct Dictionary {
     /// Source strings explicitly reviewed and intentionally kept in English.
     #[serde(default)]
     pub skip: BTreeSet<String>,
+    /// Exact translations applied at runtime to whitelisted RPC/remote-config UI display fields
+    /// (marketplace shelves/descriptions, onboarding personas, quota titles, user plan notes, etc.).
+    #[serde(default)]
+    pub dynamic: BTreeMap<String, String>,
 }
 
 impl Dictionary {
@@ -77,7 +81,7 @@ impl Dictionary {
 
     pub fn total_entries(&self) -> usize {
         let ctx_count: usize = self.contextual.values().map(BTreeMap::len).sum();
-        self.exact.len() + self.templates.len() + ctx_count
+        self.exact.len() + self.templates.len() + ctx_count + self.dynamic.len()
     }
 
     pub fn validate(&self) -> Result<()> {

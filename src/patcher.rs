@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::asar::AsarArchive;
 use crate::bundle::{EmbeddedWebBundle, patch_index_html, server_supports_web_bundle_flag};
 use crate::dict::Dictionary;
+use crate::dynamic_zh::{self, DynamicZhStats};
 use crate::integrity::{inspect_executable, patch_executable_hash};
 use crate::js_ui::{self, CandidateShape, Scope};
 use crate::locate::{Installation, default_data_root, file_mtime_ms};
@@ -147,6 +148,7 @@ pub struct ApplySummary {
     pub desktop_untranslated: usize,
     pub web_translated: usize,
     pub web_untranslated: usize,
+    pub dynamic_zh: DynamicZhStats,
     pub lossless_ui: LosslessUiStats,
     pub lossless_backend_offset: Option<usize>,
     pub lossless_config: Option<CompressConfig>,
@@ -201,6 +203,7 @@ pub struct VerifyReport {
     pub web_untranslated: usize,
     pub unused_exact: usize,
     pub unused_templates: usize,
+    pub dynamic_zh: DynamicZhStats,
     pub lossless_ui: LosslessUiStats,
     pub backend_state: String,
     pub combined_syntax_ok: bool,
@@ -609,8 +612,10 @@ pub fn verify(
     }
     let (zh_main, web_st) = js_ui::patch(&main_js, Scope::Web, false, dict)
         .context("前端 main.js 汉化复验失败")?;
-    // Verify combined zh + lossless AST patching together and re-parse with oxc_parser.
-    let (_, lossless_ui) = lossless::patch_main_js(&zh_main)
+    let (zh_dyn_main, dynamic_zh) = dynamic_zh::patch_main_js(&zh_main, &dict.dynamic)
+        .context("前端 main.js 动态 RPC 汉化复验失败")?;
+    // Verify combined zh + dynamic_zh + lossless AST patching together and re-parse with oxc_parser.
+    let (_, lossless_ui) = lossless::patch_main_js(&zh_dyn_main)
         .context("前端 main.js 叠加无损粘贴复验失败")?;
 
     Ok(VerifyReport {
@@ -627,6 +632,7 @@ pub fn verify(
         web_untranslated: web_st.untranslated,
         unused_exact: dict.exact.len().saturating_sub(used_exact.len()),
         unused_templates: dict.templates.len().saturating_sub(used_templates.len()),
+        dynamic_zh,
         lossless_ui,
         backend_state,
         combined_syntax_ok: true,
@@ -785,6 +791,7 @@ pub fn apply(
     // 2. Frontend web bundle (`main.js` + `index.html`) served via `--web_bundle_path`
     let mut web_translated = 0usize;
     let mut web_untranslated = 0usize;
+    let mut dynamic_zh = DynamicZhStats::default();
     let mut lossless_ui = LosslessUiStats::default();
     let mut web_overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut web_bundle_opt: Option<EmbeddedWebBundle> = None;
@@ -809,7 +816,10 @@ pub fn apply(
             .context("前端 main.js 汉化或语法校验失败")?;
         web_translated = st.translated;
         web_untranslated = st.untranslated;
-        working_main = patched_zh;
+        let (patched_dyn, dyn_st) = dynamic_zh::patch_main_js(&patched_zh, &dict.dynamic)
+            .context("前端 main.js 动态 RPC 汉化或语法校验失败")?;
+        dynamic_zh = dyn_st;
+        working_main = patched_dyn;
     }
 
     if opts.enable_lossless {
@@ -856,6 +866,7 @@ pub fn apply(
             desktop_untranslated,
             web_translated,
             web_untranslated,
+            dynamic_zh,
             lossless_ui,
             lossless_backend_offset: opts.enable_lossless.then_some(backend_offset).flatten(),
             lossless_config: opts.enable_lossless.then_some(opts.lossless_config),
@@ -1075,6 +1086,7 @@ pub fn apply(
         desktop_untranslated,
         web_translated,
         web_untranslated,
+        dynamic_zh,
         lossless_ui,
         lossless_backend_offset: opts.enable_lossless.then_some(backend_offset).flatten(),
         lossless_config: opts.enable_lossless.then_some(opts.lossless_config),

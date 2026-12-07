@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, AssignmentExpression, AssignmentOperator, AssignmentTarget,
-    BinaryExpression, BinaryOperator, BindingPattern, BindingProperty, CallExpression, Expression,
-    FunctionBody, MemberExpression, NewExpression, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement, StringLiteral, SwitchStatement, TemplateLiteral, VariableDeclarator,
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression,
+    AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, BindingPattern,
+    BindingProperty, CallExpression, Expression, FunctionBody, MemberExpression, NewExpression,
+    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral, SwitchStatement,
+    TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
@@ -46,6 +47,9 @@ pub struct Candidate {
     pub priority: u8,
     /// Expression byte spans for `Template` candidates (in original source).
     pub expr_spans: Vec<(usize, usize)>,
+    /// When `true`, inserts `,label:<encoded>` at `(start, end)` before `}` instead of replacing a string literal.
+    /// Used for `{ screen: "Appearance" }` route-table entries where `screen` must remain untouched.
+    pub insert_label_prop: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,7 +117,17 @@ pub fn patch(
             CandidateShape::String => {
                 if let Some(tr) = dict.lookup_exact(&cand.text, scope_str, cand.kind) {
                     if tr != cand.text {
-                        edits.push((cand.start, cand.end, encode_js_string(tr)));
+                        let repl = if cand.insert_label_prop {
+                            let prefix = if source[..cand.start].trim_end().ends_with(',') {
+                                "label:"
+                            } else {
+                                ",label:"
+                            };
+                            format!("{prefix}{}", encode_js_string(tr))
+                        } else {
+                            encode_js_string(tr)
+                        };
+                        edits.push((cand.start, cand.end, repl));
                         stats.translated += 1;
                     } else {
                         stats.skipped_known += 1;
@@ -179,7 +193,7 @@ fn apply_edits_recursive(source: &str, edits: &mut [(usize, usize, String)]) -> 
     let mut top: Vec<&(usize, usize, String)> = Vec::with_capacity(edits.len());
     for e in edits.iter() {
         if let Some(prev) = top.last() {
-            if e.1 <= prev.1 {
+            if e.1 <= prev.1 && !(e.0 == e.1 && e.0 == prev.1) {
                 continue;
             }
             if e.0 < prev.1 {
@@ -344,6 +358,7 @@ impl Collector {
             kind,
             priority,
             expr_spans: Vec::new(),
+            insert_label_prop: false,
         });
     }
 
@@ -362,6 +377,7 @@ impl Collector {
                     kind,
                     priority,
                     expr_spans: Vec::new(),
+                    insert_label_prop: false,
                 });
             }
             return;
@@ -384,6 +400,14 @@ impl Collector {
                 expr_spans.push((sp.start as usize, sp.end as usize));
             }
         }
+        if !is_human_ui_text(&pattern, true) {
+            // Outer quasis contain no translatable prose (e.g. `${D?"Unpin":"Pin"}${K?" This Conversation":""}`).
+            // Recurse into interpolated expressions so display string branches are still extracted.
+            for expr in &tpl.expressions {
+                self.collect_display_expr(expr, kind, priority);
+            }
+            return;
+        }
         let span = tpl.span;
         self.record(Candidate {
             start: span.start as usize,
@@ -393,6 +417,7 @@ impl Collector {
             kind,
             priority,
             expr_spans,
+            insert_label_prop: false,
         });
     }
 
@@ -502,6 +527,15 @@ impl Collector {
         }
         let is_notification = obj_has_any_key(obj, &["title"]) && obj_has_any_key(obj, &["body"]);
         let is_file_filter = obj_has_any_key(obj, &["name"]) && obj_has_any_key(obj, &["extensions"]);
+        let is_ui_style_props = obj_has_any_key(obj, &["variant", "size"]);
+        let is_noun_inflection = obj_has_all_keys(obj, &["lowercase", "lowercasePlural", "capitalized"]);
+        let is_remote_surface_copy = obj_has_all_keys(
+            obj,
+            &["surface", "surfaceLower", "agents", "agentsLower", "conversations", "permissions"],
+        );
+        let is_subagent_status_map = obj.properties.len() == 4
+            && obj_has_all_keys(obj, &["needsAttention", "running", "done", "killed"]);
+
         for prop_kind in &obj.properties {
             let ObjectPropertyKind::ObjectProperty(prop) = prop_kind else {
                 continue;
@@ -517,10 +551,190 @@ impl Collector {
                 self.collect_display_expr(&prop.value, "web:label", 65);
                 continue;
             }
+            if is_ui_style_props && key_name == "children" {
+                self.collect_display_expr(&prop.value, "web:button", 75);
+                continue;
+            }
+            if is_noun_inflection
+                && matches!(key_name, "lowercase" | "lowercasePlural" | "capitalized")
+            {
+                self.collect_display_expr(&prop.value, "web:noun", 70);
+                continue;
+            }
+            if is_remote_surface_copy
+                && matches!(
+                    key_name,
+                    "surface"
+                        | "surfaceLower"
+                        | "agents"
+                        | "agentsLower"
+                        | "conversations"
+                        | "permissions"
+                        | "only"
+                        | "project"
+                )
+            {
+                self.collect_display_expr(&prop.value, "web:noun", 70);
+                continue;
+            }
+            if is_subagent_status_map {
+                self.collect_display_expr(&prop.value, "web:label", 70);
+                continue;
+            }
+            if is_display_formatter_prop(key_name) {
+                self.collect_display_fn_returns(&prop.value, "web:option", 68);
+                continue;
+            }
             let Some(kind) = web_config_object_key_kind(key_name) else {
                 continue;
             };
             self.collect_display_expr(&prop.value, kind, 60);
+        }
+    }
+
+    fn collect_display_fn_returns(&mut self, expr: &Expression<'_>, kind: &'static str, priority: u8) {
+        match expr.without_parentheses() {
+            Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+                ArrowFunctionBody::FunctionBody(body) => {
+                    self.collect_block_returns(&body.statements, kind, priority);
+                }
+                other => {
+                    if let Some(expr) = other.as_expression() {
+                        self.collect_display_expr(expr, kind, priority);
+                    }
+                }
+            },
+            Expression::FunctionExpression(func) => {
+                if let Some(body) = &func.body {
+                    self.collect_block_returns(&body.statements, kind, priority);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_block_returns(&mut self, stmts: &[Statement<'_>], kind: &'static str, priority: u8) {
+        for stmt in stmts {
+            match stmt {
+                Statement::ReturnStatement(ret) => {
+                    if let Some(arg) = &ret.argument {
+                        self.collect_display_expr(arg, kind, priority);
+                    }
+                }
+                Statement::SwitchStatement(sw) => {
+                    for case in &sw.cases {
+                        self.collect_block_returns(&case.consequent, kind, priority);
+                    }
+                }
+                Statement::IfStatement(ifs) => {
+                    self.collect_stmt_returns(&ifs.consequent, kind, priority);
+                    if let Some(alt) = &ifs.alternate {
+                        self.collect_stmt_returns(alt, kind, priority);
+                    }
+                }
+                Statement::BlockStatement(b) => {
+                    self.collect_block_returns(&b.body, kind, priority);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_stmt_returns(&mut self, stmt: &Statement<'_>, kind: &'static str, priority: u8) {
+        match stmt {
+            Statement::BlockStatement(b) => self.collect_block_returns(&b.body, kind, priority),
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument {
+                    self.collect_display_expr(arg, kind, priority);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Capture `{ screen: "Appearance" }` entries inside settings screen-registry arrays
+    /// (identified by having >= 2 sibling `{ screen: "...", label: "..." }` entries) and
+    /// insert `,label:"<zh>"` without touching the internal `screen` route key.
+    fn handle_web_screen_registry_array(&mut self, arr: &ArrayExpression<'_>) {
+        let mut labeled_screens = 0usize;
+        let mut unlabeled: Vec<(usize, String)> = Vec::new();
+        for el in &arr.elements {
+            let Some(Expression::ObjectExpression(obj)) =
+                el.as_expression().map(Expression::without_parentheses)
+            else {
+                return;
+            };
+            let mut screen_val: Option<&str> = None;
+            let mut has_label = false;
+            for pk in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = pk else {
+                    return;
+                };
+                match prop_key_name(&p.key) {
+                    Some("screen") => {
+                        if let Expression::StringLiteral(s) = p.value.without_parentheses() {
+                            screen_val = s.value.as_str();
+                        }
+                    }
+                    Some("label") => has_label = true,
+                    _ => {}
+                }
+            }
+            let Some(sv) = screen_val else {
+                return;
+            };
+            if has_label {
+                labeled_screens += 1;
+            } else if obj.span.end > obj.span.start {
+                unlabeled.push((obj.span.end as usize - 1, sv.to_string()));
+            }
+        }
+        if labeled_screens < 2 || unlabeled.is_empty() {
+            return;
+        }
+        for (insert_pos, text) in unlabeled {
+            self.record(Candidate {
+                start: insert_pos,
+                end: insert_pos,
+                text,
+                shape: CandidateShape::String,
+                kind: "web:screen_label",
+                priority: 76,
+                expr_spans: Vec::new(),
+                insert_label_prop: true,
+            });
+        }
+    }
+
+    /// Capture display override tuples such as `["Provide Feedback", "Give Feedback"]`
+    /// inside `new Map([...screens.filter(a=>a.label!==void 0).map(...), ["key", "Display Label"]])`.
+    fn handle_web_screen_label_map(&mut self, expr: &NewExpression<'_>) {
+        if !matches!(expr.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Map")
+        {
+            return;
+        }
+        let Some(Expression::ArrayExpression(arr)) = expr
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+        else {
+            return;
+        };
+        let has_screen_spread = arr.elements.iter().any(|el| {
+            matches!(el, ArrayExpressionElement::SpreadElement(sp) if expr_mentions_prop(&sp.argument, "screen") && expr_mentions_prop(&sp.argument, "label"))
+        });
+        if !has_screen_spread {
+            return;
+        }
+        for el in &arr.elements {
+            if let Some(Expression::ArrayExpression(pair)) =
+                el.as_expression().map(Expression::without_parentheses)
+                && pair.elements.len() == 2
+                && let Some(val_expr) = pair.elements[1].as_expression()
+            {
+                self.collect_display_expr(val_expr, "web:screen_label", 76);
+            }
         }
     }
 
@@ -642,6 +856,8 @@ impl Collector {
                             || (is_notif && k == "body")
                         {
                             self.mark_display_expr_sinks(&p.value);
+                        } else if is_display_formatter_prop(k) {
+                            mark_display_fn_return_sinks(&p.value, &mut self.direct_sinks);
                         }
                     }
                 }
@@ -1050,28 +1266,38 @@ impl<'a> Visit<'a> for Collector {
     }
 
     fn visit_new_expression(&mut self, expr: &NewExpression<'a>) {
-        if self.scope == Scope::Desktop {
-            let is_notif = match expr.callee.without_parentheses() {
-                Expression::Identifier(id) => id.name == "Notification",
-                Expression::StaticMemberExpression(m) => m.property.name == "Notification",
-                _ => false,
-            };
-            if is_notif
-                && let Some(Expression::ObjectExpression(obj)) = expr
-                    .arguments
-                    .first()
-                    .and_then(Argument::as_expression)
-                    .map(Expression::without_parentheses)
-            {
-                self.collect_object_keys(
-                    obj,
-                    &["title", "subtitle", "body"],
-                    "desktop:notification",
-                    95,
-                );
+        match self.scope {
+            Scope::Web => self.handle_web_screen_label_map(expr),
+            Scope::Desktop => {
+                let is_notif = match expr.callee.without_parentheses() {
+                    Expression::Identifier(id) => id.name == "Notification",
+                    Expression::StaticMemberExpression(m) => m.property.name == "Notification",
+                    _ => false,
+                };
+                if is_notif
+                    && let Some(Expression::ObjectExpression(obj)) = expr
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .map(Expression::without_parentheses)
+                {
+                    self.collect_object_keys(
+                        obj,
+                        &["title", "subtitle", "body"],
+                        "desktop:notification",
+                        95,
+                    );
+                }
             }
         }
         walk::walk_new_expression(self, expr);
+    }
+
+    fn visit_array_expression(&mut self, arr: &ArrayExpression<'a>) {
+        if self.scope == Scope::Web && arr.elements.len() >= 3 {
+            self.handle_web_screen_registry_array(arr);
+        }
+        walk::walk_array_expression(self, arr);
     }
 
     fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
@@ -1132,6 +1358,7 @@ fn build_template_candidate(
             kind,
             priority,
             expr_spans: Vec::new(),
+            insert_label_prop: false,
         });
     }
     let mut pattern = String::new();
@@ -1157,6 +1384,7 @@ fn build_template_candidate(
         kind,
         priority,
         expr_spans,
+        insert_label_prop: false,
     })
 }
 
@@ -1178,6 +1406,7 @@ fn extract_expr_cands_and_refs(
                     kind,
                     priority,
                     expr_spans: Vec::new(),
+                    insert_label_prop: false,
                 });
             }
         }
@@ -1236,6 +1465,109 @@ fn obj_has_any_key(obj: &ObjectExpression<'_>, names: &[&str]) -> bool {
     })
 }
 
+fn obj_has_all_keys(obj: &ObjectExpression<'_>, names: &[&str]) -> bool {
+    names.iter().all(|name| obj_has_any_key(obj, &[name]))
+}
+
+fn is_display_formatter_prop(key: &str) -> bool {
+    matches!(
+        key,
+        "resolveOptionToString" | "displayResolver" | "getOptionLabel" | "getOptionTooltip"
+    )
+}
+
+fn mark_display_fn_return_sinks(expr: &Expression<'_>, sinks: &mut HashSet<String>) {
+    fn collect_ident(e: &Expression<'_>, sinks: &mut HashSet<String>) {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => {
+                sinks.insert(id.name.to_string());
+            }
+            Expression::ConditionalExpression(c) => {
+                collect_ident(&c.consequent, sinks);
+                collect_ident(&c.alternate, sinks);
+            }
+            Expression::LogicalExpression(l) => {
+                use oxc_ast::ast::LogicalOperator;
+                if matches!(l.operator, LogicalOperator::Or | LogicalOperator::Coalesce) {
+                    collect_ident(&l.left, sinks);
+                }
+                collect_ident(&l.right, sinks);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[Statement<'_>], sinks: &mut HashSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Statement::ReturnStatement(ret) => {
+                    if let Some(arg) = &ret.argument {
+                        collect_ident(arg, sinks);
+                    }
+                }
+                Statement::SwitchStatement(sw) => {
+                    for c in &sw.cases {
+                        walk_stmts(&c.consequent, sinks);
+                    }
+                }
+                Statement::IfStatement(ifs) => {
+                    walk_stmt(&ifs.consequent, sinks);
+                    if let Some(alt) = &ifs.alternate {
+                        walk_stmt(alt, sinks);
+                    }
+                }
+                Statement::BlockStatement(b) => walk_stmts(&b.body, sinks),
+                _ => {}
+            }
+        }
+    }
+    fn walk_stmt(stmt: &Statement<'_>, sinks: &mut HashSet<String>) {
+        match stmt {
+            Statement::BlockStatement(b) => walk_stmts(&b.body, sinks),
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument {
+                    collect_ident(arg, sinks);
+                }
+            }
+            _ => {}
+        }
+    }
+    match expr.without_parentheses() {
+        Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => walk_stmts(&body.statements, sinks),
+            other => {
+                if let Some(expr) = other.as_expression() {
+                    collect_ident(expr, sinks);
+                }
+            }
+        },
+        Expression::FunctionExpression(func) => {
+            if let Some(body) = &func.body {
+                walk_stmts(&body.statements, sinks);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_mentions_prop(expr: &Expression<'_>, prop: &str) -> bool {
+    struct PropSearch<'a> {
+        prop: &'a str,
+        found: bool,
+    }
+    impl<'a> Visit<'_> for PropSearch<'a> {
+        fn visit_static_member_expression(&mut self, it: &oxc_ast::ast::StaticMemberExpression<'_>) {
+            if it.property.name == self.prop {
+                self.found = true;
+                return;
+            }
+            walk::walk_static_member_expression(self, it);
+        }
+    }
+    let mut s = PropSearch { prop, found: false };
+    s.visit_expression(expr);
+    s.found
+}
+
 fn props_look_like_icon(props: &ObjectExpression<'_>) -> bool {
     for pk in &props.properties {
         let ObjectPropertyKind::ObjectProperty(p) = pk else {
@@ -1272,8 +1604,30 @@ fn expr_contains_icon_class(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn is_json_schema_type_value(expr: &Expression<'_>) -> bool {
+    fn is_schema_prim(s: &str) -> bool {
+        matches!(
+            s,
+            "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+        )
+    }
+    match expr.without_parentheses() {
+        Expression::StringLiteral(s) => s.value.as_str().is_some_and(is_schema_prim),
+        Expression::ArrayExpression(arr) => {
+            !arr.elements.is_empty()
+                && arr.elements.iter().all(|el| {
+                    matches!(
+                        el.as_expression().map(Expression::without_parentheses),
+                        Some(Expression::StringLiteral(s)) if s.value.as_str().is_some_and(is_schema_prim)
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 fn looks_like_schema_or_grammar_object(obj: &ObjectExpression<'_>) -> bool {
-    let mut has_type = false;
+    let mut has_schema_type = false;
     let mut has_schema_kw = false;
     for pk in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(p) = pk else {
@@ -1286,13 +1640,13 @@ fn looks_like_schema_or_grammar_object(obj: &ObjectExpression<'_>) -> bool {
             "$schema" | "$ref" | "additionalProperties" | "inputSchema" | "outputSchema"
             | "jsonSchema" | "patternProperties" | "scopeName" | "repository" | "beginCaptures"
             | "endCaptures" => return true,
-            "type" => has_type = true,
+            "type" if is_json_schema_type_value(&p.value) => has_schema_type = true,
             "properties" | "required" | "items" | "enum" | "oneOf" | "anyOf" | "allOf"
             | "minLength" | "maxLength" | "minimum" | "maximum" => has_schema_kw = true,
             _ => {}
         }
     }
-    has_type && has_schema_kw
+    has_schema_type && has_schema_kw
 }
 
 fn is_non_text_html_tag(tag: &str) -> bool {
@@ -1409,32 +1763,34 @@ fn is_component_display_prop(key: &str) -> bool {
             | "bannerText"
             | "bannerTitle"
     ) || key.ends_with("AriaLabel")
+        || key.ends_with("Label")
+        || (key.ends_with("Title") && key != "xLinkTitle")
+        || key.ends_with("Description")
+        || key.ends_with("Text")
+        || key.ends_with("Message")
         || key.ends_with("Placeholder")
         || key.ends_with("Tooltip")
+        || key == "eyebrow"
 }
 
 fn web_config_object_key_kind(key: &str) -> Option<&'static str> {
     match key {
-        "label" | "subLabel" | "shortLabel" | "longLabel" | "groupLabel" | "categoryLabel"
-        | "tabLabel" | "buttonLabel" | "actionLabel" | "confirmLabel" | "cancelLabel"
-        | "submitLabel" | "ctaLabel" | "badgeLabel" | "primaryLabel" | "secondaryLabel"
-        | "accessibilityLabel" | "displayName" => Some("web:label"),
-        "title" | "subtitle" | "heading" | "subheading" | "sectionTitle" | "modalTitle"
-        | "dialogTitle" | "deleteTitle" | "bannerTitle" | "emptyTitle" | "tooltipTitle" => {
-            Some("web:title")
-        }
-        "description" | "shortDescription" | "tooltipDescription" | "emptyDescription"
-        | "helperText" | "hint" | "caption" | "summary" => Some("web:desc"),
+        "label" | "displayName" | "eyebrow" => Some("web:label"),
+        "title" | "subtitle" | "heading" | "subheading" => Some("web:title"),
+        "description" | "hint" | "caption" | "summary" => Some("web:desc"),
         "placeholder" => Some("web:placeholder"),
-        "tooltip" | "tooltipText" | "tooltipContent" => Some("web:tooltip"),
-        "emptyText" | "emptyMessage" | "errorMessage" | "warningMessage" | "infoMessage"
-        | "statusText" | "buttonText" | "confirmText" | "cancelText" | "submitText"
-        | "actionText" | "ctaText" | "bannerText" | "headerText" | "footerText"
-        | "warningText" | "errorText" | "successText" => Some("web:text"),
+        "tooltip" | "tooltipContent" => Some("web:tooltip"),
+        "emptyMessageSingular" | "emptyMessagePlural" | "projectNoun" => Some("web:noun"),
         "aria-label" | "ariaLabel" | "aria-description" | "ariaDescription" => Some("web:attr"),
+        "xLinkTitle" | "xlinkTitle" | "rawText" | "mimeTypeLabel" | "ariaLabelledBy"
+        | "onMessage" | "insertText" | "getTitle" | "mentionText" | "rawSelectionText" => None,
         _ if key.ends_with("AriaLabel") => Some("web:attr"),
         _ if key.ends_with("Placeholder") => Some("web:placeholder"),
         _ if key.ends_with("Tooltip") => Some("web:tooltip"),
+        _ if key.ends_with("Label") => Some("web:label"),
+        _ if key.ends_with("Title") => Some("web:title"),
+        _ if key.ends_with("Description") => Some("web:desc"),
+        _ if key.ends_with("Text") || key.ends_with("Message") => Some("web:text"),
         _ => None,
     }
 }
@@ -1693,5 +2049,66 @@ console.log("Quit");
         let src = r#"const s = { type: "object", properties: { a: { type: "string", description: "Internal schema doc" } }, required: ["a"] };"#;
         let cands = extract(src, Scope::Web, false).unwrap();
         assert!(cands.iter().all(|c| c.text != "Internal schema doc") || cands.len() == 1);
+    }
+
+    #[test]
+    fn extracts_submenus_suffix_labels_empty_templates_and_screen_registry() {
+        let mut src = String::new();
+        for _ in 0..10 {
+            src.push_str(r#"F.createElement("div",null,"Item");"#);
+        }
+        src.push_str(
+            r#"
+const sub = { id: "copy", type: "submenu", label: "Copy", items: [] };
+const nav = { title: "Automations", sidebarLabel: "Automations", emptyMessagePlural: "automations" };
+const pin = { id: "pin", label: `${d ? "Unpin" : "Pin"}${k ? " This Conversation" : ""}` };
+const btn = UI({ variant: "secondary", size: "sm", children: "Details" });
+const screens = [
+  { screen: "General" },
+  { screen: "Projects", label: "Projects" },
+  { screen: "App", label: "Application" },
+  { screen: "Appearance" },
+];
+const screenMap = new Map([...screens.filter(a => a.label !== void 0).map(a => [a.screen, a.label]), ["Provide Feedback", "Give Feedback"]]);
+function opts(c) {
+  var f = c ? "Side Panel" : "Built-in Browser";
+  return {
+    resolveOptionToString: h => { switch (h) { case "preview": return f; default: return "External Browser"; } },
+    verbose: { resolveOptionToString: h => h ? "Verbose" : "Default" },
+  };
+}
+"#,
+        );
+        let mut dict = Dictionary::default();
+        dict.exact.insert("Copy".into(), "复制".into());
+        dict.exact.insert("Automations".into(), "自动化".into());
+        dict.exact.insert("automations".into(), "自动化任务".into());
+        dict.exact.insert("Pin".into(), "置顶".into());
+        dict.exact.insert("Unpin".into(), "取消置顶".into());
+        dict.exact.insert(" This Conversation".into(), "此对话".into());
+        dict.exact.insert("Details".into(), "详情".into());
+        dict.exact.insert("General".into(), "通用".into());
+        dict.exact.insert("Projects".into(), "项目".into());
+        dict.exact.insert("Application".into(), "应用程序".into());
+        dict.exact.insert("Appearance".into(), "外观".into());
+        dict.exact.insert("Give Feedback".into(), "提交反馈".into());
+        dict.exact.insert("Side Panel".into(), "侧边面板".into());
+        dict.exact.insert("Built-in Browser".into(), "内置浏览器".into());
+        dict.exact.insert("External Browser".into(), "外部浏览器".into());
+        dict.exact.insert("Verbose".into(), "详细".into());
+        dict.exact.insert("Default".into(), "默认".into());
+
+        let (patched, _) = patch(&src, Scope::Web, false, &dict).unwrap();
+        assert!(patched.contains(r#"type: "submenu", label: "复制""#));
+        assert!(patched.contains(r#"sidebarLabel: "自动化", emptyMessagePlural: "自动化任务""#));
+        assert!(patched.contains(r#"`${d ? "取消置顶" : "置顶"}${k ? "此对话" : ""}`"#));
+        assert!(patched.contains(r#"children: "详情""#));
+        // `screen` route key must stay intact while `label` is inserted!
+        assert!(patched.contains(r#"{ screen: "General" ,label:"通用"}"#));
+        assert!(patched.contains(r#"{ screen: "Appearance" ,label:"外观"}"#));
+        assert!(patched.contains(r#"["Provide Feedback", "提交反馈"]"#));
+        assert!(patched.contains(r#""侧边面板" : "内置浏览器""#));
+        assert!(patched.contains(r#"return "外部浏览器""#));
+        assert!(patched.contains(r#"h ? "详细" : "默认""#));
     }
 }
