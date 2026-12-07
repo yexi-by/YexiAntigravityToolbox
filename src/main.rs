@@ -218,8 +218,8 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
             let sum = patcher::apply(&install, &dict, data_dir, opts)?;
             print_apply_summary(&sum);
             if *relaunch && !dry_run {
-                install.launch_detached()?;
-                println!("[提示] 已启动 Antigravity App。");
+                let args = install.launch_detached()?;
+                print_launched_notice(args.as_deref());
             }
         }
         Commands::Restore {
@@ -251,8 +251,8 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
             let sum = patcher::restore(&install, data_dir)?;
             print_restore_summary(&sum);
             if *relaunch {
-                install.launch_detached()?;
-                println!("[提示] 已启动 Antigravity App。");
+                let args = install.launch_detached()?;
+                print_launched_notice(args.as_deref());
             }
         }
         Commands::Verify => {
@@ -512,10 +512,17 @@ fn prompt_custom_lossless_config() -> Result<CompressConfig> {
     CompressConfig::from_mb(max_mb, max_side, jpeg_q, tc_min)
 }
 
+fn print_launched_notice(inherited_args: Option<&str>) {
+    match inherited_args {
+        Some(args) => println!("[提示] 已启动 Antigravity App（沿用快捷方式参数：{args}）。"),
+        None => println!("[提示] 已启动 Antigravity App。"),
+    }
+}
+
 fn offer_relaunch(install: &Installation) {
     if let Ok(true) = prompt_yes_no("\n是否立即启动 Antigravity App？[Y/n]: ", true) {
         match install.launch_detached() {
-            Ok(()) => println!("[提示] 已启动 Antigravity App。"),
+            Ok(args) => print_launched_notice(args.as_deref()),
             Err(err) => eprintln!("[警告] 自动启动失败：{err:#}，请手动打开。"),
         }
     }
