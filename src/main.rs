@@ -13,12 +13,13 @@ use yexi_antigravity_toolbox::lossless::{
     DEFAULT_TRANSCODE_MIN_BYTES, PROBE_MAX_BYTES_MB,
 };
 use yexi_antigravity_toolbox::patcher::{self, ApplyOptions, InstallState};
+use yexi_antigravity_toolbox::prompt_rules::RuleState;
 
 #[derive(Parser)]
 #[command(
     name = "YexiAntigravityToolbox",
     version,
-    about = "yexi 个人反重力工具箱 — Antigravity App 离线静态汉化与无损粘贴工具"
+    about = "yexi 个人反重力工具箱 — Antigravity App 离线静态汉化、无损粘贴与验证码规则放开工具"
 )]
 struct Cli {
     /// 手动指定 Antigravity 安装目录
@@ -39,7 +40,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 应用或刷新静态补丁（默认同时启用简体中文汉化 + 无损粘贴）
+    /// 应用或刷新静态补丁（默认同时启用简体中文汉化 + 无损粘贴 + 验证码规则放开）
     Apply {
         /// 关闭简体中文汉化（仅应用其他已启用功能）
         #[arg(long)]
@@ -47,6 +48,9 @@ enum Commands {
         /// 关闭图片无损粘贴（若之前已改写后端 32 字节则自动还原）
         #[arg(long)]
         no_lossless: bool,
+        /// 关闭验证码/反机器人规则放开（若之前已改写则自动恢复官方原文）
+        #[arg(long)]
+        no_prompt_rules: bool,
         /// 探测预设：将无损粘贴 Base64 体积上限设为 50 MiB
         #[arg(long)]
         probe: bool,
@@ -90,13 +94,13 @@ enum Commands {
         #[arg(long)]
         relaunch: bool,
     },
-    /// 查看当前安装、汉化与无损粘贴状态
+    /// 查看当前安装、汉化、无损粘贴与验证码规则状态
     Status {
         /// 以 JSON 格式输出
         #[arg(long)]
         json: bool,
     },
-    /// 校验词库覆盖率、无损粘贴位点与叠加回写 JS 语法（不改文件）
+    /// 校验词库覆盖率、无损粘贴位点、规则副本与叠加回写 JS 语法（不改文件）
     Verify,
     /// 从当前安装提取 AST 界面文案（维护用）
     Extract {
@@ -155,6 +159,7 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
         Commands::Apply {
             no_zh,
             no_lossless,
+            no_prompt_rules,
             probe,
             max_bytes_mb,
             max_side,
@@ -168,6 +173,7 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
         } => {
             let enable_zh = !*no_zh;
             let enable_lossless = !*no_lossless;
+            let enable_prompt_rules = !*no_prompt_rules;
             let effective_mb = if *probe { PROBE_MAX_BYTES_MB } else { *max_bytes_mb };
             let lossless_config =
                 CompressConfig::from_mb(effective_mb, *max_side, *jpeg_quality, *transcode_min_bytes)?;
@@ -198,6 +204,14 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
                         "关闭".into()
                     }
                 );
+                println!(
+                    "  验证码规则放开：{}",
+                    if enable_prompt_rules {
+                        "启用（等长改写 5 处规则副本）"
+                    } else {
+                        "关闭"
+                    }
+                );
                 if !prompt_yes_no("确认继续？[Y/n]: ", true)? {
                     println!("已取消。");
                     return Ok(());
@@ -212,6 +226,7 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
                 enable_zh,
                 enable_lossless,
                 lossless_config,
+                enable_prompt_rules,
                 dry_run: *dry_run,
                 force_exe_hash: *force_exe_hash,
             };
@@ -293,8 +308,42 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
                 }
             );
             println!("无损后端：{}", rep.backend_state);
+            let prs = rep.prompt_rule_stats;
+            println!(
+                "规则副本：原文 {} / 已放开 {} / 未找到 {} / 多处命中 {}（共 {} 处）",
+                prs.stock,
+                prs.allowed,
+                prs.missing,
+                prs.ambiguous,
+                prs.total()
+            );
+            if prs.missing > 0 || prs.ambiguous > 0 {
+                let details: Vec<String> = rep
+                    .prompt_rules
+                    .iter()
+                    .filter(|r| !matches!(r.state, RuleState::Stock | RuleState::Allowed))
+                    .map(|r| match r.state {
+                        RuleState::Missing => format!("{}（未找到）", r.label),
+                        RuleState::Ambiguous(n) => format!("{}（命中 {} 处）", r.label, n),
+                        _ => String::new(),
+                    })
+                    .collect();
+                println!("  [注意] 异常规则副本：{}", details.join("、"));
+            }
             if rep.combined_syntax_ok {
-                println!("[通过] 词库占位符、无损位点与叠加回写 JS 语法校验全部通过。");
+                if prs.ambiguous > 0 {
+                    println!(
+                        "[警告] 词库与无损叠加校验通过，但存在 {} 处多处命中的规则副本，启用规则放开时将中止以避免误改。",
+                        prs.ambiguous
+                    );
+                } else if prs.missing > 0 {
+                    println!(
+                        "[通过] 词库占位符、无损位点与叠加回写 JS 语法校验通过（有 {} 处规则副本未找到，应用时将跳过）。",
+                        prs.missing
+                    );
+                } else {
+                    println!("[通过] 词库占位符、无损位点、规则副本与叠加回写 JS 语法校验全部通过。");
+                }
             }
         }
         Commands::Extract { out, missing_only } => {
@@ -350,15 +399,26 @@ fn run_interactive(cli: &Cli) -> Result<()> {
             );
         }
 
+        let rs = st.prompt_rule_stats;
+        let prompt_rules_on = rs.any_allowed();
+        let prompt_rule_badge = if rs.fully_allowed() {
+            "已放开".to_string()
+        } else if rs.any_allowed() {
+            format!("部分已放开 {}/{}", rs.allowed, rs.total())
+        } else {
+            "未放开".to_string()
+        };
+
         println!();
-        println!("  [1] 一键全开：简体中文汉化 + 无损粘贴（20 MiB，默认直接回车）");
-        println!("  [2] 仅简体中文汉化（关闭/还原无损粘贴）");
-        println!("  [3] 仅无损粘贴（20 MiB，保持英文界面）");
-        println!("  [4] 自定义无损粘贴参数 / 50 MiB 探测模式（含汉化）");
+        println!("  [1] 一键全开：简体中文汉化 + 无损粘贴（20 MiB）+ 验证码规则放开（默认直接回车）");
+        println!("  [2] 仅简体中文汉化（关闭/还原无损粘贴，保持当前规则放开状态）");
+        println!("  [3] 仅无损粘贴（20 MiB，保持英文界面与当前规则放开状态）");
+        println!("  [4] 自定义无损粘贴参数 / 50 MiB 探测模式（可选汉化，保持当前规则放开状态）");
         if st.can_restore {
             println!("  [5] 恢复官方原版（逐字节还原全部修改）");
         }
-        println!("  [6] 校验词库覆盖率与无损位点（不改文件）");
+        println!("  [6] 校验词库覆盖率、无损位点与规则副本（不改文件）");
+        println!("  [7] 单独切换验证码规则放开（当前：{prompt_rule_badge}）");
         println!("  [0] 退出\n");
 
         let choice = prompt_line("请选择操作 [1]: ")?;
@@ -372,6 +432,7 @@ fn run_interactive(cli: &Cli) -> Result<()> {
                 let opts = ApplyOptions {
                     enable_zh: true,
                     enable_lossless: false,
+                    enable_prompt_rules: prompt_rules_on,
                     ..Default::default()
                 };
                 if execute_interactive_apply(&install, &dict, data_dir, opts)? {
@@ -382,6 +443,45 @@ fn run_interactive(cli: &Cli) -> Result<()> {
                 let opts = ApplyOptions {
                     enable_zh: false,
                     enable_lossless: true,
+                    enable_prompt_rules: prompt_rules_on,
+                    ..Default::default()
+                };
+                if execute_interactive_apply(&install, &dict, data_dir, opts)? {
+                    return Ok(());
+                }
+            }
+            "7" => {
+                let rec = st.active_receipt.as_ref();
+                let enable_zh = rec.is_some_and(|r| r.zh_enabled);
+                let enable_lossless = rec.is_some_and(|r| r.lossless_enabled);
+                let target_prompt_rules = !prompt_rules_on;
+                if !enable_zh && !enable_lossless && !target_prompt_rules {
+                    if !st.can_restore {
+                        eprintln!("\n[提示] 当前未检测到其他已启用项且无匹配备份，请使用 restore 或重新应用。\n");
+                        continue;
+                    }
+                    if !ensure_stopped_interactive(&install)? {
+                        continue;
+                    }
+                    match patcher::restore(&install, data_dir) {
+                        Ok(sum) => {
+                            println!();
+                            print_restore_summary(&sum);
+                            offer_relaunch(&install);
+                            pause_before_exit();
+                            return Ok(());
+                        }
+                        Err(err) => eprintln!("\n[失败] {err:#}\n"),
+                    }
+                    continue;
+                }
+                let opts = ApplyOptions {
+                    enable_zh,
+                    enable_lossless,
+                    lossless_config: rec
+                        .and_then(|r| r.lossless_config)
+                        .unwrap_or(CompressConfig::DEFAULT_LOSSLESS),
+                    enable_prompt_rules: target_prompt_rules,
                     ..Default::default()
                 };
                 if execute_interactive_apply(&install, &dict, data_dir, opts)? {
@@ -401,6 +501,7 @@ fn run_interactive(cli: &Cli) -> Result<()> {
                     enable_zh,
                     enable_lossless: true,
                     lossless_config: cfg,
+                    enable_prompt_rules: prompt_rules_on,
                     ..Default::default()
                 };
                 if execute_interactive_apply(&install, &dict, data_dir, opts)? {
@@ -430,6 +531,7 @@ fn run_interactive(cli: &Cli) -> Result<()> {
                 println!("\n正在校验，请稍候...");
                 match patcher::verify(&install, &dict, data_dir) {
                     Ok(rep) => {
+                        let prs = rep.prompt_rule_stats;
                         println!(
                             "桌面壳：命中 {} / 未译 {} | 前端 UI：命中 {} / 未译 {}",
                             rep.desktop_translated,
@@ -438,11 +540,32 @@ fn run_interactive(cli: &Cli) -> Result<()> {
                             rep.web_untranslated
                         );
                         println!(
-                            "无损前端：fileSites={}，dataUrlSites={} | 后端：{}\n[通过] 叠加语法校验通过。\n",
+                            "无损前端：fileSites={}，dataUrlSites={} | 后端：{}",
                             rep.lossless_ui.file_sites,
                             rep.lossless_ui.data_url_sites,
                             rep.backend_state
                         );
+                        println!(
+                            "规则副本：原文 {} / 已放开 {} / 未找到 {} / 多处命中 {}（共 {} 处）",
+                            prs.stock,
+                            prs.allowed,
+                            prs.missing,
+                            prs.ambiguous,
+                            prs.total()
+                        );
+                        if prs.ambiguous > 0 {
+                            println!(
+                                "[警告] 叠加语法校验通过，但有 {} 处规则副本命中多处，启用规则放开时将被中止。\n",
+                                prs.ambiguous
+                            );
+                        } else if prs.missing > 0 {
+                            println!(
+                                "[通过] 叠加语法校验通过（有 {} 处规则副本未找到，应用时将跳过）。\n",
+                                prs.missing
+                            );
+                        } else {
+                            println!("[通过] 词库、无损位点、规则副本与叠加语法校验全部通过。\n");
+                        }
                     }
                     Err(err) => eprintln!("\n[失败] {err:#}\n"),
                 }
@@ -587,9 +710,35 @@ fn print_status_card(st: &patcher::StatusReport, dict: &Dictionary) {
                 rec.lossless_file_sites, rec.lossless_data_url_sites
             ));
         }
+        if rec.prompt_rules_enabled {
+            feats.push(format!("验证码规则放开（{} 处）", rec.prompt_rules_applied.len()));
+        }
         println!("已启用项：{}", feats.join(" + "));
     }
     println!("后端配置：{}", st.backend_state);
+    let rs = st.prompt_rule_stats;
+    println!(
+        "验证码规则：{}",
+        if rs.fully_allowed() {
+            format!("已放开（{}/{} 处）", rs.allowed, rs.total())
+        } else if rs.any_allowed() {
+            format!(
+                "部分已放开（已放开 {}/{} / 原文 {} / 未找到 {} / 多处命中 {}）",
+                rs.allowed,
+                rs.total(),
+                rs.stock,
+                rs.missing,
+                rs.ambiguous
+            )
+        } else if rs.missing > 0 || rs.ambiguous > 0 {
+            format!(
+                "未放开（原文 {} / 已放开 {} / 未找到 {} / 多处命中 {}）",
+                rs.stock, rs.allowed, rs.missing, rs.ambiguous
+            )
+        } else {
+            format!("未放开（原文 {} / 已放开 {}）", rs.stock, rs.allowed)
+        }
+    );
     println!(
         "签名保护：{}",
         if st.fuse_enforced {
@@ -626,6 +775,32 @@ fn print_apply_summary(sum: &patcher::ApplySummary) {
     } else {
         println!("  无损粘贴：未启用（官方默认压缩）");
     }
+    let rs = sum.prompt_rule_stats;
+    if sum.prompt_rules_enabled {
+        if rs.allowed > 0 {
+            let verb = if sum.dry_run { "计划放开" } else { "已放开" };
+            let labels = sum.prompt_rule_labels.join(" / ");
+            let skipped_tail = if rs.missing > 0 {
+                format!("；另有 {} 处未找到已跳过", rs.missing)
+            } else {
+                String::new()
+            };
+            println!(
+                "  验证码规则：{verb}（{}/{} 处等长改写：{labels}{skipped_tail}）",
+                rs.allowed,
+                rs.total()
+            );
+        } else {
+            println!(
+                "  验证码规则：未命中（0/{} 处，当前版本原文可能已变化，已跳过）",
+                rs.total()
+            );
+        }
+    } else if rs.allowed > 0 {
+        println!("  验证码规则：仍有 {} 处为放开状态", rs.allowed);
+    } else {
+        println!("  验证码规则：未启用（保留官方原文）");
+    }
     println!(
         "  主程序  ：{}",
         if sum.exe_patched {
@@ -643,19 +818,30 @@ fn print_apply_summary(sum: &patcher::ApplySummary) {
 }
 
 fn print_restore_summary(sum: &patcher::RestoreSummary) {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     if sum.asar_restored {
-        parts.push("app.asar");
+        parts.push("app.asar".into());
     }
     if sum.server_restored {
-        parts.push(if sum.legacy_server_restored {
-            "language_server.exe（含旧版内嵌 ZIP）"
+        if sum.legacy_server_restored {
+            parts.push("language_server.exe（含旧版内嵌 ZIP）".into());
         } else {
-            "language_server.exe（32B 配置）"
-        });
+            let mut srv_parts = Vec::new();
+            if sum.server_cfg_restored {
+                srv_parts.push("32B 配置".to_string());
+            }
+            if sum.server_rules_restored > 0 {
+                srv_parts.push(format!("{} 处规则原文", sum.server_rules_restored));
+            }
+            if srv_parts.is_empty() {
+                parts.push("language_server.exe".into());
+            } else {
+                parts.push(format!("language_server.exe（{}）", srv_parts.join(" + ")));
+            }
+        }
     }
     if sum.exe_restored {
-        parts.push("Antigravity.exe");
+        parts.push("Antigravity.exe".into());
     }
     println!(
         "[完成] 已逐字节恢复 Antigravity {} 官方原版（{}）。",

@@ -8,4 +8,5 @@ pub mod locate;
 pub mod lossless;
 pub mod ls_hook;
 pub mod patcher;
+pub mod prompt_rules;
 pub mod util;

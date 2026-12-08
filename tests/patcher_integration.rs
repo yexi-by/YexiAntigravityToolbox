@@ -114,6 +114,15 @@ fn build_fake_server_exe(main_js: &str) -> (Vec<u8>, usize, usize, usize, Vec<u8
     let cfg_offset = bin.len();
     bin.extend_from_slice(&CompressConfig::ORIGINAL.to_le_bytes());
     bin.extend_from_slice(b"_PADDING_");
+    // The five stock prompt-rule copies, laid out the way the real binary has them: two template
+    // bodies (one raw, one with `\"` escapes), a browser sub-agent fragment, a browser rule and a
+    // desktop-policy sentence.
+    let rules = yexi_antigravity_toolbox::prompt_rules::load_rules().unwrap();
+    for (i, rule) in rules.rules.iter().enumerate() {
+        bin.extend_from_slice(format!("_PROMPT_TPL_{i}_").as_bytes());
+        bin.extend_from_slice(rule.find.as_bytes());
+        bin.extend_from_slice(b"__END__");
+    }
     let zip_bytes = build_zip_bytes(main_js);
     let zip_start = bin.len();
     bin.extend_from_slice(&zip_bytes);
@@ -263,10 +272,11 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
     assert_eq!(sum.lossless_ui.data_url_sites, 1);
     assert_eq!(fs::read(&install.executable).unwrap(), fx.orig_exe);
 
-    // Server file length must remain strictly identical; embedded ZIP stays untouched; only 32B changed.
+    // Server file length must remain strictly identical; embedded ZIP stays untouched; 32B + 5 rules changed.
     let srv_after = fs::read(&install.server).unwrap();
     assert_eq!(srv_after.len(), fx.orig_srv.len());
     assert_eq!(&srv_after[fx.zip_start..fx.zip_end], fx.orig_zip.as_slice());
+    assert_eq!(rule_states(&srv_after), (0, 5, 0));
     assert_eq!(
         inspect_backend_bytes(&srv_after, Some(fx.cfg_offset)),
         BackendStatus::Patched {
@@ -275,13 +285,14 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
         }
     );
 
-    // meta.json MUST match post-patch server SHA-256 (zero conflict!).
+    // meta.json MUST match post-patch server SHA-256 (32B + prompt rules, zero conflict!).
     let meta: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(install.override_meta_path()).unwrap()).unwrap();
     assert_eq!(
         meta["server_sha256"].as_str(),
         Some(sha256_bytes(&srv_after).as_str())
     );
+    assert_eq!(meta["server_size"].as_u64(), Some(srv_after.len() as u64));
 
     let patched_asar = AsarArchive::open(&install.asar).unwrap();
     assert!(patched_asar.contains_packed(HOOK_MODULE_PATH));
@@ -342,14 +353,37 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
         },
     )
     .unwrap();
-    assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
+    // Backend 32 bytes are back to stock, while the (default-on) prompt-rule copies stay allowed.
+    let srv_zh_only = fs::read(&install.server).unwrap();
+    assert_eq!(
+        inspect_backend_bytes(&srv_zh_only, Some(fx.cfg_offset)),
+        BackendStatus::Original {
+            offset: fx.cfg_offset
+        }
+    );
+    assert_ne!(srv_zh_only, fx.orig_srv);
     assert!(
         !fs::read_to_string(install.override_web_dir().join("main.js"))
             .unwrap()
             .contains(UI_MARKER)
     );
 
-    // 4. Switch to lossless-only -> keeps English UI & `lang="en"`
+    // 3b. Switching to zh-only with prompt rules disabled restores language_server.exe byte-for-byte.
+    patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: true,
+            enable_lossless: false,
+            enable_prompt_rules: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
+
+    // 4. Switch to lossless + prompt rules (no zh) -> keeps English UI & `lang="en"`
     patcher::apply(
         &install,
         &sample_dict("关闭"),
@@ -381,6 +415,8 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
     let r = patcher::restore(&install, Some(&data_dir)).unwrap();
     assert!(r.asar_restored);
     assert!(r.server_restored);
+    assert!(r.server_cfg_restored);
+    assert_eq!(r.server_rules_restored, 5);
     assert!(!r.exe_restored);
     assert_eq!(fs::read(&install.asar).unwrap(), fx.orig_asar);
     assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
@@ -390,6 +426,25 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
         patcher::status(&install, Some(&data_dir)).unwrap().state,
         InstallState::Stock
     );
+
+    // 6. Pure zh-only apply + restore does NOT claim language_server.exe was restored.
+    patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: true,
+            enable_lossless: false,
+            enable_prompt_rules: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_zh = patcher::restore(&install, Some(&data_dir)).unwrap();
+    assert!(r_zh.asar_restored);
+    assert!(!r_zh.server_restored);
+    assert!(!r_zh.server_cfg_restored);
+    assert_eq!(r_zh.server_rules_restored, 0);
 }
 
 #[test]
@@ -520,4 +575,343 @@ fn refuses_to_restore_over_official_update() {
     assert!(err.to_string().contains("新版原版"));
     assert_eq!(fs::read(&install.asar).unwrap(), newer_asar);
     assert!(!install.override_root().exists());
+}
+
+fn rule_states(data: &[u8]) -> (usize, usize, usize) {
+    let rules = yexi_antigravity_toolbox::prompt_rules::load_rules().unwrap();
+    let s = yexi_antigravity_toolbox::prompt_rules::inspect(data, &rules).1;
+    (s.stock, s.allowed, s.missing)
+}
+
+#[test]
+fn prompt_rules_toggle_is_equal_length_and_restores_byte_identical() {
+    use yexi_antigravity_toolbox::prompt_rules::{self, RuleState, rule_state};
+
+    let tmp = TempDir::new("prompt-rules");
+    let app_dir = tmp.path().join("app");
+    let data_dir = tmp.path().join("data");
+    let fx = create_fixture(&app_dir, true);
+    let rules = prompt_rules::load_rules().unwrap();
+
+    let install = Installation::from_root(&app_dir).unwrap();
+    assert_eq!(rule_states(&fx.orig_srv), (5, 0, 0));
+
+    // Dry-run projects 5/5 allowed without writing anything.
+    let dry = patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: false,
+            enable_lossless: false,
+            enable_prompt_rules: true,
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.prompt_rule_stats.allowed, 5);
+    assert_eq!(dry.prompt_rule_labels.len(), 5);
+    assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
+
+    // Enable only the prompt-rule feature (no zh, no lossless), even with fuse enforced:
+    // app.asar and Antigravity.exe must stay byte-identical and no override dir is written.
+    let sum = patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: false,
+            enable_lossless: false,
+            enable_prompt_rules: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(sum.prompt_rules_enabled);
+    assert!(!sum.exe_patched);
+    assert_eq!(sum.prompt_rule_labels.len(), 5);
+    assert_eq!(fs::read(&install.asar).unwrap(), fx.orig_asar);
+    assert_eq!(fs::read(&install.executable).unwrap(), fx.orig_exe);
+    assert!(!install.override_meta_path().exists());
+
+    let after = fs::read(&install.server).unwrap();
+    assert_eq!(after.len(), fx.orig_srv.len(), "file length must not change");
+    assert_eq!(rule_states(&after), (0, 5, 0));
+    for rule in &rules.rules {
+        assert_eq!(rule_state(&after, rule), RuleState::Allowed, "{}", rule.id);
+    }
+    let mut expected = fx.orig_srv.clone();
+    for rule in &rules.rules {
+        let off = find_unique(&expected, rule.find.as_bytes());
+        expected[off..off + rule.find.len()].copy_from_slice(rule.replace.as_bytes());
+    }
+    assert_eq!(after, expected, "only the rule copies may differ from stock");
+
+    let st = patcher::status(&install, Some(&data_dir)).unwrap();
+    assert!(st.prompt_rule_stats.fully_allowed());
+    assert!(!st.server_hash_mismatch);
+    assert!(st.active_receipt.as_ref().unwrap().prompt_rules_enabled);
+    assert_eq!(st.active_receipt.as_ref().unwrap().prompt_rules_applied.len(), 5);
+
+    // Verify reports all 5 rules as allowed.
+    let vrep = patcher::verify(&install, &sample_dict("关闭"), Some(&data_dir)).unwrap();
+    assert_eq!(vrep.prompt_rule_stats.allowed, 5);
+    assert_eq!(vrep.prompt_rules.len(), 5);
+    assert!(vrep.prompt_rules.iter().all(|r| r.state == RuleState::Allowed));
+
+    // Re-applying is idempotent and emits no spurious rewrite notice.
+    let idem = patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: false,
+            enable_lossless: false,
+            enable_prompt_rules: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read(&install.server).unwrap(), after);
+    assert!(!idem.notices.iter().any(|n| n.contains("已改写")));
+
+    // Switch from full patched (fuse on -> exe patched) back to prompt-rules-only:
+    // restores app.asar & Antigravity.exe cleanly and removes override dir.
+    let full = patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions::default(),
+    )
+    .unwrap();
+    assert!(full.exe_patched);
+    assert!(install.override_meta_path().is_file());
+
+    let back = patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: false,
+            enable_lossless: false,
+            enable_prompt_rules: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!back.exe_patched);
+    assert_eq!(fs::read(&install.asar).unwrap(), fx.orig_asar);
+    assert_eq!(fs::read(&install.executable).unwrap(), fx.orig_exe);
+    assert!(!install.override_root().exists());
+    assert_eq!(fs::read(&install.server).unwrap(), after);
+
+    // With every feature switched off, `apply` refuses and tells the user to use `restore`.
+    let err = patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: false,
+            enable_lossless: false,
+            enable_prompt_rules: false,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("至少需启用一项功能"), "{err}");
+    assert_eq!(fs::read(&install.server).unwrap(), after, "unchanged");
+
+    // Full restore returns the stock wording byte-for-byte without touching unmodified app.asar.
+    let r = patcher::restore(&install, Some(&data_dir)).unwrap();
+    assert!(!r.asar_restored);
+    assert!(!r.exe_restored);
+    assert!(r.server_restored);
+    assert!(!r.server_cfg_restored);
+    assert_eq!(r.server_rules_restored, 5);
+    assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
+    assert_eq!(rule_states(&fs::read(&install.server).unwrap()), (5, 0, 0));
+
+    let vrep_after = patcher::verify(&install, &sample_dict("关闭"), Some(&data_dir)).unwrap();
+    assert_eq!(vrep_after.prompt_rule_stats.stock, 5);
+    assert_eq!(vrep_after.prompt_rule_stats.allowed, 0);
+}
+
+#[test]
+fn prompt_rules_refuse_to_write_when_stock_text_is_ambiguous_or_absent() {
+    use yexi_antigravity_toolbox::prompt_rules::{
+        self, RuleState, allow_all, restore_all, rule_state,
+    };
+
+    let rules = prompt_rules::load_rules().unwrap();
+    let main = &rules.rules[0];
+    let tmp = TempDir::new("prompt-rules-unsafe");
+
+    // Ambiguous: the stock text appears twice.
+    let mut dup = b"HDR".to_vec();
+    dup.extend_from_slice(main.find.as_bytes());
+    dup.extend_from_slice(b"MID");
+    dup.extend_from_slice(main.find.as_bytes());
+    assert_eq!(rule_state(&dup, main), RuleState::Ambiguous(2));
+    let path = tmp.path().join("dup.bin");
+    fs::write(&path, &dup).unwrap();
+    let err = allow_all(&path, &dup, &rules).unwrap_err();
+    assert!(err.to_string().contains("命中 2 处"), "{err}");
+    assert!(restore_all(&path, &dup, &rules).is_err());
+    assert_eq!(fs::read(&path).unwrap(), dup, "nothing may be written");
+
+    // Absent: no rule text at all -> 0 mutations, all 5 skipped, nothing written.
+    let bare = b"HDR_ONLY_TAIL".to_vec();
+    let path = tmp.path().join("bare.bin");
+    fs::write(&path, &bare).unwrap();
+    let out_bare = allow_all(&path, &bare, &rules).unwrap();
+    assert!(out_bare.active.is_empty());
+    assert!(out_bare.mutations.is_empty());
+    assert_eq!(out_bare.skipped.len(), 5);
+    assert_eq!(fs::read(&path).unwrap(), bare);
+
+    // Partial: one copy present, four absent -> only the present one is rewritten.
+    let mut part = b"HDR".to_vec();
+    part.extend_from_slice(main.find.as_bytes());
+    let path = tmp.path().join("part.bin");
+    fs::write(&path, &part).unwrap();
+    let out_part = allow_all(&path, &part, &rules).unwrap();
+    assert_eq!(out_part.active, vec!["main".to_string()]);
+    assert_eq!(out_part.mutations.len(), 1);
+    assert_eq!(out_part.skipped.len(), 4);
+    let out = fs::read(&path).unwrap();
+    assert_eq!(out.len(), part.len());
+    assert!(
+        out.windows(main.replace.len())
+            .any(|w| w == main.replace.as_bytes())
+    );
+
+    // Re-running on already-rewritten partial binary writes 0 mutations.
+    let out_again = allow_all(&path, &out, &rules).unwrap();
+    assert_eq!(out_again.active, vec!["main".to_string()]);
+    assert!(out_again.mutations.is_empty());
+    assert_eq!(out_again.skipped.len(), 4);
+}
+
+#[test]
+fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
+    use yexi_antigravity_toolbox::prompt_rules;
+
+    let rules = prompt_rules::load_rules().unwrap();
+
+    // Case 1: Only 1 of 5 rule copies exists (4 missing).
+    let tmp1 = TempDir::new("prompt-rules-partial");
+    let app1 = tmp1.path().join("app");
+    let data1 = tmp1.path().join("data");
+    let fx1 = create_fixture(&app1, false);
+    let mut partial_srv = fx1.orig_srv.clone();
+    for rule in &rules.rules[1..] {
+        let off = find_unique(&partial_srv, rule.find.as_bytes());
+        partial_srv[off] ^= 0x20; // drift wording on 4 copies
+    }
+    fs::write(app1.join("resources").join("bin").join("language_server.exe"), &partial_srv)
+        .unwrap();
+
+    let install1 = Installation::from_root(&app1).unwrap();
+    let sum1 = patcher::apply(
+        &install1,
+        &sample_dict("关闭"),
+        Some(&data1),
+        ApplyOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sum1.prompt_rule_stats.allowed, 1);
+    assert_eq!(sum1.prompt_rule_stats.missing, 4);
+    assert_eq!(sum1.prompt_rule_labels, vec![rules.rules[0].label.clone()]);
+
+    let st1 = patcher::status(&install1, Some(&data1)).unwrap();
+    assert!(st1.prompt_rule_stats.any_allowed());
+    assert!(!st1.prompt_rule_stats.fully_allowed());
+    let rec1 = st1.active_receipt.as_ref().unwrap();
+    assert!(rec1.prompt_rules_enabled);
+    assert_eq!(rec1.prompt_rules_applied, vec!["main".to_string()]);
+
+    let r1 = patcher::restore(&install1, Some(&data1)).unwrap();
+    assert!(r1.server_restored);
+    assert!(r1.server_cfg_restored);
+    assert_eq!(r1.server_rules_restored, 1);
+    assert_eq!(fs::read(&install1.server).unwrap(), partial_srv);
+
+    // Case 2: All 5 rule copies missing (official wording drift).
+    let tmp2 = TempDir::new("prompt-rules-all-missing");
+    let app2 = tmp2.path().join("app");
+    let data2 = tmp2.path().join("data");
+    let fx2 = create_fixture(&app2, false);
+    let mut drifted_srv = fx2.orig_srv.clone();
+    for rule in &rules.rules {
+        let off = find_unique(&drifted_srv, rule.find.as_bytes());
+        drifted_srv[off] ^= 0x20;
+    }
+    fs::write(app2.join("resources").join("bin").join("language_server.exe"), &drifted_srv)
+        .unwrap();
+
+    let install2 = Installation::from_root(&app2).unwrap();
+
+    // Prompt-rules-only aborts up front (both dry-run and real apply) without touching disk.
+    for dry in [true, false] {
+        let err = patcher::apply(
+            &install2,
+            &sample_dict("关闭"),
+            Some(&data2),
+            ApplyOptions {
+                enable_zh: false,
+                enable_lossless: false,
+                enable_prompt_rules: true,
+                dry_run: dry,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("未在 language_server.exe 中找到任何规则副本"), "{err}");
+        assert_eq!(fs::read(&install2.server).unwrap(), drifted_srv);
+    }
+
+    // Combined apply skips all 5 missing rules with notice and STILL applies zh + lossless cleanly.
+    let sum2 = patcher::apply(
+        &install2,
+        &sample_dict("关闭"),
+        Some(&data2),
+        ApplyOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sum2.prompt_rule_stats.allowed, 0);
+    assert_eq!(sum2.prompt_rule_stats.missing, 5);
+    assert!(sum2.prompt_rule_labels.is_empty());
+    assert!(sum2.notices.iter().any(|n| n.contains("未找到")));
+
+    let st2 = patcher::status(&install2, Some(&data2)).unwrap();
+    let rec2 = st2.active_receipt.as_ref().unwrap();
+    assert!(!rec2.prompt_rules_enabled);
+    assert!(rec2.prompt_rules_applied.is_empty());
+    assert!(!st2.server_hash_mismatch);
+    assert_eq!(
+        inspect_backend_bytes(&fs::read(&install2.server).unwrap(), Some(fx2.cfg_offset)),
+        BackendStatus::Patched {
+            offset: fx2.cfg_offset,
+            config: CompressConfig::DEFAULT_LOSSLESS
+        }
+    );
+
+    let r2 = patcher::restore(&install2, Some(&data2)).unwrap();
+    assert!(r2.server_restored);
+    assert!(r2.server_cfg_restored);
+    assert_eq!(r2.server_rules_restored, 0);
+    assert_eq!(fs::read(&install2.server).unwrap(), drifted_srv);
+}
+
+fn find_unique(hay: &[u8], needle: &[u8]) -> usize {
+    let hits: Vec<usize> = hay
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(hits.len(), 1);
+    hits[0]
 }

@@ -1,6 +1,6 @@
 # yexi 个人反重力工具箱（YexiAntigravityToolbox）
 
-适用于 **Windows x64** 版 **Antigravity App**（当前适配 **2.38.0**）的离线静态工具箱，集成**简体中文汉化**与**图片无损粘贴**。
+适用于 **Windows x64** 版 **Antigravity App**（当前适配 **2.38.0**）的离线静态工具箱，集成**简体中文汉化**、**图片无损粘贴**与**验证码 / 反机器人规则放开**。
 
 基于 Rust（Edition 2024 + `oxc_parser`）编写，单文件原生 `.exe`（约 2 MB），零运行时依赖、无联网行为、无后台常驻进程，支持自动检测安装目录、原版备份与一键逐字节恢复。
 
@@ -26,9 +26,14 @@
 2. **图片无损粘贴**
    - **前端 AST 直通**：取消聊天框粘贴/上传时的 `1024 px / 1 MiB` Canvas 降采样与转码，PNG / JPEG / WebP / GIF 原字节直通；保留 SVG 转 PNG 与 `320 px` 缩略图生成。
    - **后端 32 字节配置补丁**：原地修改 `language_server.exe` 中的 `DefaultCompressConfig`（文件长度严格不变），默认上限 `MaxBytes = 20 MiB (Base64)`、`MaxSide = 100000 px`、`JPEGQuality = 100`、`TranscodeMinBytes = 0`（禁用 PNG 强转 JPEG），支持 **50 MiB 探测模式**与自定义参数。
-3. **统一覆写，互不冲突**
-   - 汉化与无损粘贴共用同一前端覆写目录与 `language_server.exe` 哈希校验，可自由组合（全开 / 仅汉化 / 仅无损）或随时切换。
-   - 切回“仅汉化”时会自动把后端 32 字节还原为官方默认；自动重启时会自动沿用 Antigravity 快捷方式里的启动参数（例如 `--remote-debugging-port=0`）。
+3. **验证码 / 反机器人规则放开**
+   - **等长原地改写**：把编译在 `language_server.exe` 提示词模板里的 5 处「禁止处理验证码」规则改写为明确允许的表述——主系统提示词、其转义副本、浏览器子代理、浏览器操作、桌面操作策略（文件长度严格不变）。
+   - **按内容定位**：每处规则以官方原文精确匹配，且要求全文唯一命中；官方更新导致部分措辞变化时自动跳过未命中条目并提示（与其他功能同开时不阻断其他功能；仅单独启用规则放开且全部未命中时中止并不写入）；多处命中则中止，不会误改。
+   - **可单独开关**：菜单 `[7]` 或 `--no-prompt-rules` 单独开/关，不改动其他功能；仅启用规则放开时不改动 `app.asar` 与 `Antigravity.exe`；关闭或恢复官方原版时逐字节还原官方原文。
+   - **说明**：规则放开只是移除了提示词层面的限制，模型仍可能因自身训练而拒绝；是否生效取决于所用模型。
+4. **统一覆写，互不冲突**
+   - 汉化、无损粘贴与规则放开共用同一前端覆写目录与 `language_server.exe` 哈希校验，可自由组合（全开 / 仅汉化 / 仅无损 / 仅规则放开）或随时切换。
+   - 切回“仅汉化”时会自动把后端 32 字节还原为官方默认（保持当前规则放开状态）；自动重启时会自动沿用 Antigravity 快捷方式里的启动参数（例如 `--remote-debugging-port=0`）。
 
 ---
 
@@ -69,12 +74,13 @@
 
 | 选项 | 说明 | 适用人群 |
 | :---: | --- | --- |
-| **`1`（默认直接回车）** | **一键全开**：简体中文汉化 + 图片无损粘贴（20 MiB） | **绝大多数用户推荐** |
-| **`2`** | **仅简体中文汉化**（若之前开过无损粘贴，会自动还原后端配置） | 只需要中文界面 |
-| **`3`** | **仅图片无损粘贴**（20 MiB，保持官方英文界面） | 习惯英文界面但需要原图粘贴 |
-| **`4`** | **自定义无损粘贴参数 / 50 MiB 探测模式**（按提示输入 `P` 即选 50 MiB，可选是否同时开汉化） | 需要调整体积上限或测试更高上限 |
+| **`1`（默认直接回车）** | **一键全开**：简体中文汉化 + 图片无损粘贴（20 MiB）+ 验证码规则放开 | **绝大多数用户推荐** |
+| **`2`** | **仅简体中文汉化**（关闭/还原无损粘贴，保持当前规则放开状态） | 只需要中文界面 |
+| **`3`** | **仅图片无损粘贴**（20 MiB，保持英文界面与当前规则放开状态） | 习惯英文界面但需要原图粘贴 |
+| **`4`** | **自定义无损粘贴参数 / 50 MiB 探测模式**（按提示输入 `P` 即选 50 MiB，可选汉化，保持当前规则放开状态） | 需要调整体积上限或测试更高上限 |
 | **`5`** | **恢复官方原版**（逐字节还原全部修改；仅在已有备份时显示） | 需要撤销补丁或卸载前还原 |
-| **`6`** | **校验词库覆盖率与无损位点**（只读检查，不改任何文件） | 官方更新后想先预览适配情况 |
+| **`6`** | **校验词库覆盖率、无损位点与规则副本**（只读检查，不改任何文件） | 官方更新后想先预览适配情况 |
+| **`7`** | **单独切换验证码规则放开**（不改动其他功能；若当前仅启用了规则放开，关闭时自动恢复原版） | 单独开启或关闭规则放开 |
 | **`0`（或 `Q`）** | 退出程序 | — |
 
 **新手直接按一次回车键即可**（默认选中 `[1]`）。
@@ -97,7 +103,8 @@
 1. 看到 **`是否立即启动 Antigravity App？[Y/n]:`** 时直接**按回车**重启（会自动沿用桌面/开始菜单/任务栏快捷方式中的启动参数，例如 `--remote-debugging-port=0`）。
 2. **如何确认已生效**：
    - **汉化生效**：主界面侧栏、设置页、右键菜单与插件市场简介变为简体中文。
-   - **无损粘贴生效**：粘贴一张大于 `1024 px` 或 `1 MiB` 的高分辨率 PNG 截图，不再被前端模糊降采样；如需确认详细状态，重新打开工具箱即可看到 `已启用项：汉化 (...) + 无损粘贴 (file=1, dataUrl=1)`。
+   - **无损粘贴生效**：粘贴一张大于 `1024 px` 或 `1 MiB` 的高分辨率 PNG 截图，不再被前端模糊降采样；如需确认详细状态，重新打开工具箱即可看到 `已启用项：汉化 (...) + 无损粘贴 (file=1, dataUrl=1) + 验证码规则放开（5 处）`。
+   - **验证码规则放开生效**：重新打开工具箱或运行 `status`，可看到 `验证码规则：已放开（5/5 处）`（若新版中仅部分规则命中，会显示 `部分已放开`）。
 
 ---
 
@@ -112,7 +119,7 @@
 
 ### 2. 切换功能组合或调整无损上限
 
-无需先恢复原版，直接再次运行工具箱选择 `[1]`、`[2]`、`[3]` 或 `[4]` 即可原地切换：
+无需先恢复原版，直接再次运行工具箱选择 `[1]`、`[2]`、`[3]` 或 `[4]` 即可原地切换。只需单独开/关「验证码规则放开」时选择 `[7]`，不会改动其他功能：
 
 - **Gemini 模型** inline 整包上限约 `20 MB`（默认 `20 MiB Base64` 预设即针对此上限）。
 - **Claude（Vertex AI）模型**单图仍受上游服务端 `5 MB Base64` 限制，调高本地上限无法突破上游服务端拒绝阈值。
@@ -133,10 +140,10 @@
 
 | 路径 | 改动内容 | 能否逐字节恢复 |
 | --- | --- | :---: |
-| `resources/app.asar` | 汉化桌面壳菜单/弹窗脚本，并注入轻量 `--web_bundle_path` 启动钩子（`yexi-ls-hook.cjs`） | 是（从 `app.asar.orig` 还原） |
+| `resources/app.asar` | 启用汉化或无损粘贴时汉化桌面壳菜单/弹窗脚本，并注入轻量 `--web_bundle_path` 启动钩子（`yexi-antigravity-toolbox.js`）；仅启用规则放开时不修改 | 是（从 `app.asar.orig` 还原） |
 | `resources/yexi-antigravity-toolbox/` | 展开的前端覆写目录（汉化/无损改写后的 `main.js`）与 `meta.json` 哈希校验文件 | 是（恢复时整目录删除） |
-| `resources/bin/language_server.exe` | **仅启用无损粘贴时**原地改写唯一匹配的 32 字节 `DefaultCompressConfig`（文件大小严格不变） | 是（还原为官方默认 32 字节并校验 SHA-256） |
-| `Antigravity.exe` | 当 Electron ASAR 完整性 fuse 未开启时**完全不修改**，保留原始数字签名；仅当 fuse 开启或显式指定 `--force-exe-hash` 时同步更新哈希 | 是（从 `Antigravity.exe.orig` 还原） |
+| `resources/bin/language_server.exe` | 启用无损粘贴时原地改写唯一匹配的 32 字节 `DefaultCompressConfig`；启用验证码规则放开时原地等长改写 5 处内置提示词规则（文件大小严格不变） | 是（还原为官方默认 32 字节与官方规则原文并校验 SHA-256） |
+| `Antigravity.exe` | 当 Electron ASAR 完整性 fuse 未开启（或仅启用规则放开未修改 `app.asar`）时**完全不修改**，保留原始数字签名；仅当修改了 `app.asar` 且 fuse 开启或显式指定 `--force-exe-hash` 时同步更新哈希 | 是（从 `Antigravity.exe.orig` 还原） |
 | `%LOCALAPPDATA%\YexiAntigravityToolbox\` | 存放原版文件备份与 `receipt.json` 校验清单 | — |
 
 ---
@@ -198,17 +205,20 @@ Antigravity 关闭主窗口后可能仍驻留在系统托盘或后台。请右�
 
 ```powershell
 # 应用补丁
-.\YexiAntigravityToolbox.exe apply                  # 同时应用汉化 + 无损粘贴（默认 20 MiB）
-.\YexiAntigravityToolbox.exe apply --no-lossless    # 仅应用简体中文汉化（自动还原后端 32B 配置）
-.\YexiAntigravityToolbox.exe apply --no-zh          # 仅应用图片无损粘贴（保持英文界面）
-.\YexiAntigravityToolbox.exe apply --probe          # 探测预设：Base64 上限设为 50 MiB
+.\YexiAntigravityToolbox.exe apply                                             # 同时应用汉化 + 无损粘贴（默认 20 MiB）+ 验证码规则放开
+.\YexiAntigravityToolbox.exe apply --no-prompt-rules                           # 应用汉化 + 无损粘贴，关闭/还原验证码规则放开
+.\YexiAntigravityToolbox.exe apply --no-lossless --no-prompt-rules             # 仅应用简体中文汉化（自动还原后端 32B 配置与规则原文）
+.\YexiAntigravityToolbox.exe apply --no-zh --no-prompt-rules                   # 仅应用图片无损粘贴（保持英文界面，关闭规则放开）
+.\YexiAntigravityToolbox.exe apply --no-zh --no-lossless                       # 仅应用验证码规则放开（不改动 app.asar 与 Antigravity.exe）
+.\YexiAntigravityToolbox.exe apply --no-zh --no-lossless --no-prompt-rules     # 三项全关时拒绝执行，请改用 restore
+.\YexiAntigravityToolbox.exe apply --probe                                     # 探测预设：Base64 上限设为 50 MiB
 .\YexiAntigravityToolbox.exe apply --max-bytes-mb 18 --max-side 100000 --jpeg-quality 100 --transcode-min-bytes 0
-.\YexiAntigravityToolbox.exe apply --yes --kill --relaunch   # 无人值守：关闭 -> 打补丁 -> 重启
-.\YexiAntigravityToolbox.exe apply --dry-run        # 仅演练解析与匹配，不写入任何文件
+.\YexiAntigravityToolbox.exe apply --yes --kill --relaunch                     # 无人值守：关闭 -> 打补丁 -> 重启
+.\YexiAntigravityToolbox.exe apply --dry-run                                   # 仅演练解析与匹配，不写入任何文件
 
 # 状态、校验与恢复
-.\YexiAntigravityToolbox.exe status                 # 查看安装版本、补丁与后端配置状态
-.\YexiAntigravityToolbox.exe verify                 # 校验词库覆盖率、无损位点与叠加回写 JS 语法
+.\YexiAntigravityToolbox.exe status                 # 查看安装版本、补丁、后端配置与验证码规则状态
+.\YexiAntigravityToolbox.exe verify                 # 校验词库覆盖率、无损位点、规则副本与叠加回写 JS 语法
 .\YexiAntigravityToolbox.exe restore --yes --kill   # 一键逐字节恢复官方原版
 ```
 
@@ -244,7 +254,7 @@ cargo run -- extract --missing-only --out .local/missing.json
 cargo build --release
 ```
 
-发布产物位于 `target/release/YexiAntigravityToolbox.exe`。词库文件位于 [dict/zh-CN.json](dict/zh-CN.json)（包含 `exact` / `templates` / `contextual` / `skip` / `dynamic` 五段，编译时由 `build.rs` 压缩嵌入可执行文件）。
+发布产物位于 `target/release/YexiAntigravityToolbox.exe`。汉化词库位于 [dict/zh-CN.json](dict/zh-CN.json)（包含 `exact` / `templates` / `contextual` / `skip` / `dynamic` 五段，编译时由 `build.rs` 压缩嵌入可执行文件）；验证码规则文本位于 [dict/prompt_rules.json](dict/prompt_rules.json)（编译时直接内嵌）。
 
 > 旧版 C#（.NET / WPF）实现已通过 Git 标签 `legacy-csharp` 归档保留。
 

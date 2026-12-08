@@ -17,6 +17,7 @@ use crate::lossless::{
     self, BackendStatus, CompressConfig, LosslessUiStats, inspect_backend_bytes,
     write_backend_config, write_range_in_place,
 };
+use crate::prompt_rules::{self, RuleState, RuleStats};
 use crate::ls_hook::{
     HOOK_MODULE_PATH, LEGACY_HOOK_MODULE_PATH, attach_to_language_server_js, hook_module_source,
 };
@@ -31,6 +32,7 @@ pub struct ApplyOptions {
     pub enable_zh: bool,
     pub enable_lossless: bool,
     pub lossless_config: CompressConfig,
+    pub enable_prompt_rules: bool,
     pub dry_run: bool,
     pub force_exe_hash: bool,
 }
@@ -41,6 +43,7 @@ impl Default for ApplyOptions {
             enable_zh: true,
             enable_lossless: true,
             lossless_config: CompressConfig::DEFAULT_LOSSLESS,
+            enable_prompt_rules: true,
             dry_run: false,
             force_exe_hash: false,
         }
@@ -65,6 +68,12 @@ pub struct PatchReceipt {
     pub lossless_file_sites: usize,
     #[serde(default)]
     pub lossless_data_url_sites: usize,
+    /// Whether the CAPTCHA/anti-bot prompt-rule allowance rewrite is active on this install.
+    #[serde(default)]
+    pub prompt_rules_enabled: bool,
+    /// Rule copies that were rewritten (stable ids from `prompt_rules.rs`).
+    #[serde(default)]
+    pub prompt_rules_applied: Vec<String>,
     #[serde(default)]
     pub server_cfg_offset: Option<usize>,
     #[serde(default)]
@@ -134,6 +143,7 @@ pub struct StatusReport {
     pub backend_config: Option<CompressConfig>,
     pub legacy_lossless_detected: bool,
     pub server_hash_mismatch: bool,
+    pub prompt_rule_stats: RuleStats,
     pub active_receipt: Option<PatchReceipt>,
     pub backup_dir: String,
 }
@@ -152,6 +162,9 @@ pub struct ApplySummary {
     pub lossless_ui: LosslessUiStats,
     pub lossless_backend_offset: Option<usize>,
     pub lossless_config: Option<CompressConfig>,
+    pub prompt_rules_enabled: bool,
+    pub prompt_rule_stats: RuleStats,
+    pub prompt_rule_labels: Vec<String>,
     pub legacy_server_restored: bool,
     pub exe_patched: bool,
     pub backup_dir: PathBuf,
@@ -165,6 +178,8 @@ pub struct RestoreSummary {
     pub asar_restored: bool,
     pub exe_restored: bool,
     pub server_restored: bool,
+    pub server_cfg_restored: bool,
+    pub server_rules_restored: usize,
     pub legacy_server_restored: bool,
 }
 
@@ -188,6 +203,13 @@ pub struct ExtractReport {
     pub items: Vec<ExtractedItem>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleCheck {
+    pub id: String,
+    pub label: String,
+    pub state: RuleState,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifyReport {
     pub app_version: String,
@@ -206,6 +228,8 @@ pub struct VerifyReport {
     pub dynamic_zh: DynamicZhStats,
     pub lossless_ui: LosslessUiStats,
     pub backend_state: String,
+    pub prompt_rule_stats: RuleStats,
+    pub prompt_rules: Vec<RuleCheck>,
     pub combined_syntax_ok: bool,
 }
 
@@ -385,6 +409,7 @@ pub fn status(install: &Installation, data_root: Option<&Path>) -> Result<Status
     if legacy_srv.is_some() {
         backend_state.push_str(" [旧版无损补丁，可自动迁移还原]");
     }
+    let (_, prompt_rule_stats) = prompt_rules::inspect(&server_bytes, &prompt_rules::load_rules()?);
 
     let server_hash_mismatch = active
         .as_ref()
@@ -421,6 +446,7 @@ pub fn status(install: &Installation, data_root: Option<&Path>) -> Result<Status
         backend_config,
         legacy_lossless_detected: legacy_srv.is_some(),
         server_hash_mismatch,
+        prompt_rule_stats,
         active_receipt,
         backup_dir: backups_root(data_root)?.to_string_lossy().to_string(),
     })
@@ -596,6 +622,16 @@ pub fn verify(
     if legacy_srv.is_some() {
         backend_state.push_str(" [旧版无损补丁]");
     }
+    let rule_set = prompt_rules::load_rules()?;
+    let (rule_rows, prompt_rule_stats) = prompt_rules::inspect(&server_bytes, &rule_set);
+    let prompt_rules = rule_rows
+        .into_iter()
+        .map(|(r, state)| RuleCheck {
+            id: r.id.clone(),
+            label: r.label.clone(),
+            state,
+        })
+        .collect();
 
     let bundle = open_clean_web_bundle(install, data_root)?;
     let main_js = bundle.read_text("main.js")?;
@@ -635,6 +671,8 @@ pub fn verify(
         dynamic_zh,
         lossless_ui,
         backend_state,
+        prompt_rule_stats,
+        prompt_rules,
         combined_syntax_ok: true,
     })
 }
@@ -645,8 +683,8 @@ pub fn apply(
     data_root: Option<&Path>,
     opts: ApplyOptions,
 ) -> Result<ApplySummary> {
-    if !opts.enable_zh && !opts.enable_lossless {
-        bail!("至少需启用一项功能（简体中文汉化或无损粘贴）；如需撤销全部修改请使用 restore");
+    if !opts.enable_zh && !opts.enable_lossless && !opts.enable_prompt_rules {
+        bail!("至少需启用一项功能（简体中文汉化、无损粘贴或验证码规则放开）；如需撤销全部修改请使用 restore");
     }
     if opts.enable_zh {
         dict.validate()?;
@@ -714,7 +752,7 @@ pub fn apply(
         }
     }
 
-    let server_bytes = fs::read(&install.server)
+    let mut server_bytes = fs::read(&install.server)
         .with_context(|| format!("无法读取服务程序：{}", install.server.display()))?;
     let current_server_sha = sha256_bytes(&server_bytes);
 
@@ -746,7 +784,34 @@ pub fn apply(
         _ => (None, None),
     };
 
-    let server_orig_sha = if matches!(backend_status, BackendStatus::Original { .. }) {
+    // Prompt-rule copies live in the same binary as the 32-byte backend config. An ambiguous copy
+    // (stock or replacement text found more than once) aborts up front, before any file is touched.
+    // Missing copies are skipped with a notice so other enabled features are never blocked; only
+    // when prompt-rules is the sole requested feature and zero copies match do we abort up front.
+    let rule_set = prompt_rules::load_rules()?;
+    let (rule_rows, prompt_rules_before) = prompt_rules::inspect(&server_bytes, &rule_set);
+    for (rule, state) in &rule_rows {
+        if let RuleState::Ambiguous(n) = state {
+            bail!(
+                "规则副本「{}」（{}）在 language_server.exe 中命中 {n} 处，已中止以避免误改",
+                rule.label,
+                rule.id
+            );
+        }
+    }
+    if opts.enable_prompt_rules
+        && !opts.enable_zh
+        && !opts.enable_lossless
+        && prompt_rules_before.stock == 0
+        && prompt_rules_before.allowed == 0
+    {
+        bail!("未在 language_server.exe 中找到任何规则副本，当前版本可能已变化，未写入任何内容");
+    }
+
+    // The binary is only "stock" when the 32-byte config is stock AND no rule copy is allowed.
+    let server_orig_sha = if matches!(backend_status, BackendStatus::Original { .. })
+        && prompt_rules_before.allowed == 0
+    {
         current_server_sha.clone()
     } else if let Some((_, ref rec)) = active
         && rec.server_sha256 == current_server_sha
@@ -788,7 +853,8 @@ pub fn apply(
         }
     }
 
-    // 2. Frontend web bundle (`main.js` + `index.html`) served via `--web_bundle_path`
+    // 2. Frontend web bundle (`main.js` + `index.html`) served via `--web_bundle_path`.
+    // Only required when zh or lossless frontend patching is enabled.
     let mut web_translated = 0usize;
     let mut web_untranslated = 0usize;
     let mut dynamic_zh = DynamicZhStats::default();
@@ -797,66 +863,110 @@ pub fn apply(
     let mut web_bundle_opt: Option<EmbeddedWebBundle> = None;
     let mut web_main_sha: Option<String> = None;
 
-    if !server_supports_web_bundle_flag(&install.server)?
-        || !asar.contains_packed("dist/languageServer.js")
-    {
-        bail!("当前版本未识别到 --web_bundle_path 原生前端覆写入口，无法安全应用前端补丁");
-    }
+    if opts.enable_zh || opts.enable_lossless {
+        if !server_supports_web_bundle_flag(&install.server)?
+            || !asar.contains_packed("dist/languageServer.js")
+        {
+            bail!("当前版本未识别到 --web_bundle_path 原生前端覆写入口，无法安全应用前端补丁");
+        }
 
-    let bundle = if opts.dry_run && legacy_srv.is_some() {
-        open_clean_web_bundle(install, data_root)?
-    } else {
-        EmbeddedWebBundle::from_binary(&server_bytes)?
-    };
-    let orig_main_js = bundle.read_text("main.js")?;
-    let mut working_main = orig_main_js.clone();
-
-    if opts.enable_zh {
-        let (patched_zh, st) = js_ui::patch(&working_main, Scope::Web, false, dict)
-            .context("前端 main.js 汉化或语法校验失败")?;
-        web_translated = st.translated;
-        web_untranslated = st.untranslated;
-        let (patched_dyn, dyn_st) = dynamic_zh::patch_main_js(&patched_zh, &dict.dynamic)
-            .context("前端 main.js 动态 RPC 汉化或语法校验失败")?;
-        dynamic_zh = dyn_st;
-        working_main = patched_dyn;
-    }
-
-    if opts.enable_lossless {
-        let (patched_ll, ll_stats) = lossless::patch_main_js(&working_main)
-            .context("前端 main.js 无损粘贴改写或语法校验失败")?;
-        lossless_ui = ll_stats;
-        working_main = patched_ll;
-    }
-
-    if working_main != orig_main_js {
-        let main_bytes = working_main.into_bytes();
-        let main_hash = sha256_bytes(&main_bytes);
-        let index_html = bundle.read_text("index.html")?;
-        let patched_html = patch_index_html(&index_html, &main_hash, opts.enable_zh);
-
-        let ls_base = match replacements.get("dist/languageServer.js") {
-            Some(b) => String::from_utf8(b.clone())?,
-            None => asar.read_text("dist/languageServer.js")?,
+        let bundle = if opts.dry_run && legacy_srv.is_some() {
+            open_clean_web_bundle(install, data_root)?
+        } else {
+            EmbeddedWebBundle::from_binary(&server_bytes)?
         };
-        let hooked_ls = attach_to_language_server_js(&ls_base)?;
-        replacements.insert("dist/languageServer.js".into(), hooked_ls.into_bytes());
-        replacements.insert(HOOK_MODULE_PATH.into(), hook_module_source().into_bytes());
+        let orig_main_js = bundle.read_text("main.js")?;
+        let mut working_main = orig_main_js.clone();
 
-        web_overrides.insert("main.js".into(), main_bytes);
-        web_overrides.insert("index.html".into(), patched_html.into_bytes());
-        web_main_sha = Some(main_hash);
-        web_bundle_opt = Some(bundle);
+        if opts.enable_zh {
+            let (patched_zh, st) = js_ui::patch(&working_main, Scope::Web, false, dict)
+                .context("前端 main.js 汉化或语法校验失败")?;
+            web_translated = st.translated;
+            web_untranslated = st.untranslated;
+            let (patched_dyn, dyn_st) = dynamic_zh::patch_main_js(&patched_zh, &dict.dynamic)
+                .context("前端 main.js 动态 RPC 汉化或语法校验失败")?;
+            dynamic_zh = dyn_st;
+            working_main = patched_dyn;
+        }
+
+        if opts.enable_lossless {
+            let (patched_ll, ll_stats) = lossless::patch_main_js(&working_main)
+                .context("前端 main.js 无损粘贴改写或语法校验失败")?;
+            lossless_ui = ll_stats;
+            working_main = patched_ll;
+        }
+
+        if working_main != orig_main_js {
+            let main_bytes = working_main.into_bytes();
+            let main_hash = sha256_bytes(&main_bytes);
+            let index_html = bundle.read_text("index.html")?;
+            let patched_html = patch_index_html(&index_html, &main_hash, opts.enable_zh);
+
+            let ls_base = match replacements.get("dist/languageServer.js") {
+                Some(b) => String::from_utf8(b.clone())?,
+                None => asar.read_text("dist/languageServer.js")?,
+            };
+            let hooked_ls = attach_to_language_server_js(&ls_base)?;
+            replacements.insert("dist/languageServer.js".into(), hooked_ls.into_bytes());
+            replacements.insert(HOOK_MODULE_PATH.into(), hook_module_source().into_bytes());
+
+            web_overrides.insert("main.js".into(), main_bytes);
+            web_overrides.insert("index.html".into(), patched_html.into_bytes());
+            web_main_sha = Some(main_hash);
+            web_bundle_opt = Some(bundle);
+        }
     }
 
-    if opts.enable_zh && desktop_translated == 0 && web_translated == 0 && !opts.enable_lossless {
+    let has_prompt_work = opts.enable_prompt_rules
+        && (prompt_rules_before.stock > 0 || prompt_rules_before.allowed > 0);
+    if opts.enable_zh
+        && desktop_translated == 0
+        && web_translated == 0
+        && !opts.enable_lossless
+        && !has_prompt_work
+    {
         bail!("当前词库未命中任何可应用的译文，未对安装目录做任何修改");
     }
 
+    let need_asar_patch = !replacements.is_empty();
+    let prev_exe_patched = active.as_ref().is_some_and(|(_, rec)| rec.exe_patched);
     let integrity = inspect_executable(&orig_exe_path)?;
-    let need_exe_patch = integrity.fuse_enforced || opts.force_exe_hash;
+    let need_exe_patch = need_asar_patch && (integrity.fuse_enforced || opts.force_exe_hash);
 
     if opts.dry_run {
+        let (proj_stats, proj_labels) = if opts.enable_prompt_rules {
+            let mut labels = Vec::new();
+            let mut skipped = Vec::new();
+            for (rule, state) in &rule_rows {
+                match state {
+                    RuleState::Stock | RuleState::Allowed => labels.push(rule.label.clone()),
+                    RuleState::Missing => skipped.push(rule.id.clone()),
+                    RuleState::Ambiguous(_) => {}
+                }
+            }
+            if !skipped.is_empty() {
+                notices.push(format!(
+                    "有 {} 处规则副本在当前版本中未找到（官方可能已调整措辞），这些位置将保持原样：{}",
+                    skipped.len(),
+                    skipped.join("、")
+                ));
+            }
+            let stats = RuleStats {
+                stock: 0,
+                allowed: prompt_rules_before.stock + prompt_rules_before.allowed,
+                missing: prompt_rules_before.missing,
+                ambiguous: 0,
+            };
+            (stats, labels)
+        } else {
+            let stats = RuleStats {
+                stock: prompt_rules_before.stock + prompt_rules_before.allowed,
+                allowed: 0,
+                missing: prompt_rules_before.missing,
+                ambiguous: 0,
+            };
+            (stats, Vec::new())
+        };
         return Ok(ApplySummary {
             app_version: install.version.clone(),
             zh_enabled: opts.enable_zh,
@@ -870,6 +980,9 @@ pub fn apply(
             lossless_ui,
             lossless_backend_offset: opts.enable_lossless.then_some(backend_offset).flatten(),
             lossless_config: opts.enable_lossless.then_some(opts.lossless_config),
+            prompt_rules_enabled: opts.enable_prompt_rules,
+            prompt_rule_stats: proj_stats,
+            prompt_rule_labels: proj_labels,
             legacy_server_restored,
             exe_patched: need_exe_patch,
             backup_dir,
@@ -910,6 +1023,7 @@ pub fn apply(
         let prev = prev_backend_cfg.unwrap_or(CompressConfig::ORIGINAL);
         if prev != opts.lossless_config {
             write_backend_config(&install.server, off, opts.lossless_config)?;
+            server_bytes[off..off + 32].copy_from_slice(&opts.lossless_config.to_le_bytes());
             backend_changed = Some((off, prev));
         }
     } else if let (Some(off), Some(prev)) = (backend_offset, prev_backend_cfg)
@@ -917,14 +1031,143 @@ pub fn apply(
     {
         // User switched from lossless enabled -> disabled: restore stock 32 bytes cleanly.
         write_backend_config(&install.server, off, CompressConfig::ORIGINAL)?;
+        server_bytes[off..off + 32].copy_from_slice(&CompressConfig::ORIGINAL.to_le_bytes());
         backend_changed = Some((off, prev));
         notices.push("已将 language_server.exe 后端压缩配置恢复为官方默认".into());
     }
 
-    let post_server_sha = sha256_file(&install.server)?;
-    let (server_size, server_mtime_ms) = file_mtime_ms(&install.server)?;
+    let rollback_server = |backend_changed: Option<(usize, CompressConfig)>,
+                           mutations: &[prompt_rules::RuleMutation]| {
+        if !mutations.is_empty() {
+            let _ = prompt_rules::rollback_mutations(&install.server, mutations);
+        }
+        if let Some((off, prev_cfg)) = backend_changed {
+            let _ = write_backend_config(&install.server, off, prev_cfg);
+        }
+    };
+
+    // 3b. Rewrite (or restore) the CAPTCHA/anti-bot prompt-rule copies in the same binary. Like the
+    // backend config this is an equal-length in-place edit, so `meta.json` below records the exact
+    // resulting SHA-256. Each written range is verified on disk by `write_range_in_place`, and any
+    // failure rolls back both Step 3 and Step 3b cleanly.
+    struct Step3bOutcome {
+        mutations: Vec<prompt_rules::RuleMutation>,
+        applied_ids: Vec<String>,
+        labels: Vec<String>,
+        stats: RuleStats,
+    }
+
+    let step3b_res: Result<Step3bOutcome> = (|| {
+        if opts.enable_prompt_rules {
+            let outcome = prompt_rules::allow_all(&install.server, &server_bytes, &rule_set)?;
+            if !outcome.mutations.is_empty() {
+                prompt_rules::apply_mutations_to_buffer(&mut server_bytes, &outcome.mutations);
+                let (_, after) = prompt_rules::inspect(&server_bytes, &rule_set);
+                if after.stock != 0 || after.ambiguous != 0 {
+                    let _ = prompt_rules::rollback_mutations(&install.server, &outcome.mutations);
+                    bail!(
+                        "规则改写后状态复验失败（原文 {} / 多处命中 {}）",
+                        after.stock,
+                        after.ambiguous
+                    );
+                }
+                notices.push(format!(
+                    "已改写 {} 处 CAPTCHA/反机器人规则副本（等长原地改写，文件长度不变）",
+                    outcome.mutations.len()
+                ));
+                if !outcome.skipped.is_empty() {
+                    notices.push(format!(
+                        "有 {} 处规则副本在当前版本中未找到（官方可能已调整措辞），这些位置保持原样：{}",
+                        outcome.skipped.len(),
+                        outcome.skipped.join("、")
+                    ));
+                }
+                Ok(Step3bOutcome {
+                    mutations: outcome.mutations,
+                    applied_ids: outcome.active,
+                    labels: outcome.active_labels,
+                    stats: after,
+                })
+            } else {
+                if !outcome.skipped.is_empty() {
+                    notices.push(format!(
+                        "有 {} 处规则副本在当前版本中未找到（官方可能已调整措辞），这些位置保持原样：{}",
+                        outcome.skipped.len(),
+                        outcome.skipped.join("、")
+                    ));
+                }
+                Ok(Step3bOutcome {
+                    mutations: Vec::new(),
+                    applied_ids: outcome.active,
+                    labels: outcome.active_labels,
+                    stats: prompt_rules_before,
+                })
+            }
+        } else {
+            let mutations = prompt_rules::restore_all(&install.server, &server_bytes, &rule_set)?;
+            if !mutations.is_empty() {
+                prompt_rules::apply_mutations_to_buffer(&mut server_bytes, &mutations);
+                let (_, after) = prompt_rules::inspect(&server_bytes, &rule_set);
+                if after.allowed != 0 {
+                    let _ = prompt_rules::rollback_mutations(&install.server, &mutations);
+                    bail!(
+                        "规则还原后状态复验失败（仍有 {} 处为允许状态）",
+                        after.allowed
+                    );
+                }
+                notices.push(format!(
+                    "已将 {} 处 CAPTCHA/反机器人规则副本恢复为官方原文",
+                    mutations.len()
+                ));
+                Ok(Step3bOutcome {
+                    mutations,
+                    applied_ids: Vec::new(),
+                    labels: Vec::new(),
+                    stats: after,
+                })
+            } else {
+                Ok(Step3bOutcome {
+                    mutations: Vec::new(),
+                    applied_ids: Vec::new(),
+                    labels: Vec::new(),
+                    stats: prompt_rules_before,
+                })
+            }
+        }
+    })();
+
+    let Step3bOutcome {
+        mutations: prompt_rule_mutations,
+        applied_ids: prompt_rules_applied,
+        labels: prompt_rule_labels,
+        stats: prompt_rule_stats,
+    } = match step3b_res {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_server(backend_changed, &[]);
+            return Err(e);
+        }
+    };
+
+    let post_server_sha = match sha256_file(&install.server) {
+        Ok(s) => s,
+        Err(e) => {
+            rollback_server(backend_changed, &prompt_rule_mutations);
+            return Err(e);
+        }
+    };
+    let (server_size, server_mtime_ms) = match file_mtime_ms(&install.server) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_server(backend_changed, &prompt_rule_mutations);
+            return Err(e);
+        }
+    };
 
     // 4. Stage patched `app.asar`, optional `Antigravity.exe`, and `resources/yexi-antigravity-toolbox`.
+    // When neither zh nor lossless is enabled (`!need_asar_patch`), avoid repacking `app.asar` or
+    // touching `Antigravity.exe` on a stock install; if switching away from a prior zh/lossless
+    // patch, restore `app.asar` (and `Antigravity.exe` if previously patched) cleanly from backup.
     let pid = std::process::id();
     let stage_asar = install.asar.with_extension(format!("asar.stage-{pid}"));
     let stage_exe = install.executable.with_extension(format!("exe.stage-{pid}"));
@@ -940,24 +1183,61 @@ pub fn apply(
     };
 
     let apply_res: Result<(String, String, Option<String>)> = (|| {
-        let new_header_hash = asar.write_patched(&stage_asar, &replacements)?;
-        let verify_asar = AsarArchive::open(&stage_asar)?;
-        if verify_asar.header_hash() != new_header_hash {
-            bail!("新生成的 app.asar 头部哈希复验不一致");
-        }
-        for (rel, expected) in &replacements {
-            if verify_asar.read_bytes(rel)? != expected.as_slice() {
-                bail!("新生成的 app.asar 文件内容校验失败：{rel}");
-            }
-        }
-        let asar_patched_sha = sha256_file(&stage_asar)?;
+        let (new_header_hash, asar_patched_sha, exe_patched_sha, write_asar, write_exe, restore_exe_sha) =
+            if need_asar_patch {
+                let new_header_hash = asar.write_patched(&stage_asar, &replacements)?;
+                let verify_asar = AsarArchive::open(&stage_asar)?;
+                if verify_asar.header_hash() != new_header_hash {
+                    bail!("新生成的 app.asar 头部哈希复验不一致");
+                }
+                for (rel, expected) in &replacements {
+                    if verify_asar.read_bytes(rel)? != expected.as_slice() {
+                        bail!("新生成的 app.asar 文件内容校验失败：{rel}");
+                    }
+                }
+                let asar_patched_sha = sha256_file(&stage_asar)?;
 
-        let exe_patched_sha = if need_exe_patch {
-            patch_executable_hash(&orig_exe_path, &stage_exe, asar.header_hash(), &new_header_hash)?;
-            Some(sha256_file(&stage_exe)?)
-        } else {
-            None
-        };
+                let exe_patched_sha = if need_exe_patch {
+                    patch_executable_hash(
+                        &orig_exe_path,
+                        &stage_exe,
+                        asar.header_hash(),
+                        &new_header_hash,
+                    )?;
+                    Some(sha256_file(&stage_exe)?)
+                } else {
+                    None
+                };
+                (
+                    new_header_hash,
+                    asar_patched_sha,
+                    exe_patched_sha,
+                    true,
+                    need_exe_patch,
+                    None,
+                )
+            } else {
+                let cur_asar_sha = sha256_file(&install.asar)?;
+                let need_restore_asar = cur_asar_sha != asar_orig_sha;
+                if need_restore_asar {
+                    fs::copy(&orig_asar_path, &stage_asar)?;
+                }
+                let restore_exe_sha = if prev_exe_patched {
+                    let orig_sha = sha256_file(&orig_exe_path)?;
+                    fs::copy(&orig_exe_path, &stage_exe)?;
+                    Some(orig_sha)
+                } else {
+                    None
+                };
+                (
+                    asar.header_hash().to_string(),
+                    asar_orig_sha.clone(),
+                    None,
+                    need_restore_asar,
+                    prev_exe_patched,
+                    restore_exe_sha,
+                )
+            };
 
         if let Some(bundle) = &web_bundle_opt {
             let web_sub = stage_web.join("web");
@@ -994,24 +1274,28 @@ pub fn apply(
             if web_bundle_opt.is_some() {
                 fs::rename(&stage_web, &override_root)?;
             }
-            replace_file(&stage_asar, &install.asar)?;
-            if need_exe_patch {
+            if write_asar {
+                replace_file(&stage_asar, &install.asar)?;
+                if sha256_file(&install.asar)? != asar_patched_sha {
+                    bail!("写入后 app.asar 校验失败");
+                }
+            }
+            if write_exe {
                 replace_file(&stage_exe, &install.executable)?;
-            }
-            if sha256_file(&install.asar)? != asar_patched_sha {
-                bail!("写入后 app.asar 校验失败");
-            }
-            if let Some(ref exp_exe) = exe_patched_sha
-                && sha256_file(&install.executable)? != *exp_exe
-            {
-                bail!("写入后 Antigravity.exe 校验失败");
+                if let Some(exp_exe) = exe_patched_sha.as_ref().or(restore_exe_sha.as_ref())
+                    && sha256_file(&install.executable)? != *exp_exe
+                {
+                    bail!("写入后 Antigravity.exe 校验失败");
+                }
             }
             Ok(())
         })();
 
         if let Err(err) = commit_res {
-            let _ = fs::copy(&bak_asar, &install.asar);
-            if need_exe_patch && bak_exe.is_file() {
+            if write_asar {
+                let _ = fs::copy(&bak_asar, &install.asar);
+            }
+            if write_exe && bak_exe.is_file() {
                 let _ = fs::copy(&bak_exe, &install.executable);
             }
             let _ = fs::remove_dir_all(&override_root);
@@ -1035,9 +1319,7 @@ pub fn apply(
     let (new_header_hash, asar_patched_sha, exe_patched_sha) = match apply_res {
         Ok(v) => v,
         Err(e) => {
-            if let Some((off, prev_cfg)) = backend_changed {
-                let _ = write_backend_config(&install.server, off, prev_cfg);
-            }
+            rollback_server(backend_changed, &prompt_rule_mutations);
             cleanup_stages();
             return Err(e);
         }
@@ -1056,6 +1338,8 @@ pub fn apply(
         lossless_config: opts.enable_lossless.then_some(opts.lossless_config),
         lossless_file_sites: lossless_ui.file_sites,
         lossless_data_url_sites: lossless_ui.data_url_sites,
+        prompt_rules_enabled: opts.enable_prompt_rules && !prompt_rules_applied.is_empty(),
+        prompt_rules_applied,
         server_cfg_offset: opts.enable_lossless.then_some(backend_offset).flatten(),
         server_original_sha256: Some(server_orig_sha),
         asar_original_sha256: asar_orig_sha,
@@ -1090,6 +1374,9 @@ pub fn apply(
         lossless_ui,
         lossless_backend_offset: opts.enable_lossless.then_some(backend_offset).flatten(),
         lossless_config: opts.enable_lossless.then_some(opts.lossless_config),
+        prompt_rules_enabled: opts.enable_prompt_rules,
+        prompt_rule_stats,
+        prompt_rule_labels,
         legacy_server_restored,
         exe_patched: need_exe_patch,
         backup_dir,
@@ -1114,6 +1401,8 @@ pub fn restore(install: &Installation, data_root: Option<&Path>) -> Result<Resto
     let mut asar_restored = false;
     let mut exe_restored = false;
     let mut server_restored = false;
+    let mut server_cfg_restored = false;
+    let mut server_rules_restored = 0usize;
     let mut legacy_server_restored = false;
 
     if active.is_none() && legacy_srv.is_none() {
@@ -1135,6 +1424,7 @@ pub fn restore(install: &Installation, data_root: Option<&Path>) -> Result<Resto
     if let Some((ref ldir, ref lrec)) = legacy_srv {
         restore_legacy_lossless_server(install, ldir, lrec)?;
         server_restored = true;
+        server_cfg_restored = true;
         legacy_server_restored = true;
     }
 
@@ -1163,32 +1453,53 @@ pub fn restore(install: &Installation, data_root: Option<&Path>) -> Result<Resto
             exe_restored = true;
         }
 
-        if !server_restored
-            && rec.lossless_enabled
-            && let Some(off) = rec.server_cfg_offset
-            && rec.server_sha256 == current_server_sha
-        {
-            write_backend_config(&install.server, off, CompressConfig::ORIGINAL)?;
-            if let Some(ref orig_srv_sha) = rec.server_original_sha256 {
-                let actual = sha256_file(&install.server)?;
-                if actual != *orig_srv_sha {
-                    bail!(
-                        "恢复 language_server.exe 后哈希不一致（期望 {orig_srv_sha}，实际 {actual}）"
-                    );
+        let server_was_modified = rec
+            .server_original_sha256
+            .as_deref()
+            .is_none_or(|orig| !orig.eq_ignore_ascii_case(&current_server_sha));
+        let need_server_check = server_was_modified
+            || rec.lossless_enabled
+            || rec.prompt_rules_enabled
+            || rec.server_cfg_offset.is_some();
+
+        if !server_restored && rec.server_sha256 == current_server_sha && need_server_check {
+            // Restore by what the binary actually contains, not by the last apply's intent flags:
+            // either feature may have been enabled earlier and switched off later.
+            let rule_set = prompt_rules::load_rules()?;
+            let fresh = fs::read(&install.server)?;
+            let restored_rules = prompt_rules::restore_all(&install.server, &fresh, &rule_set)?;
+            server_rules_restored = restored_rules.len();
+            if let Some(off) = rec.server_cfg_offset {
+                let cur_cfg = inspect_backend_bytes(&fresh, Some(off));
+                if !matches!(cur_cfg, BackendStatus::Original { .. }) {
+                    write_backend_config(&install.server, off, CompressConfig::ORIGINAL)?;
+                    server_cfg_restored = true;
                 }
             }
-            server_restored = true;
+            if server_was_modified || server_cfg_restored || server_rules_restored > 0 {
+                if let Some(ref orig_srv_sha) = rec.server_original_sha256 {
+                    let actual = sha256_file(&install.server)?;
+                    if actual != *orig_srv_sha {
+                        bail!(
+                            "恢复 language_server.exe 后哈希不一致（期望 {orig_srv_sha}，实际 {actual}）"
+                        );
+                    }
+                }
+                server_restored = true;
+            }
         }
 
-        let stage_asar = install
-            .asar
-            .with_extension(format!("asar.restore-{}", std::process::id()));
-        fs::copy(&bak_asar, &stage_asar)?;
-        replace_file(&stage_asar, &install.asar)?;
         if sha256_file(&install.asar)? != rec.asar_original_sha256 {
-            bail!("恢复 app.asar 后校验失败");
+            let stage_asar = install
+                .asar
+                .with_extension(format!("asar.restore-{}", std::process::id()));
+            fs::copy(&bak_asar, &stage_asar)?;
+            replace_file(&stage_asar, &install.asar)?;
+            if sha256_file(&install.asar)? != rec.asar_original_sha256 {
+                bail!("恢复 app.asar 后校验失败");
+            }
+            asar_restored = true;
         }
-        asar_restored = true;
 
         rec.restored = true;
         fs::write(dir.join("receipt.json"), serde_json::to_string_pretty(&rec)?)?;
@@ -1206,6 +1517,8 @@ pub fn restore(install: &Installation, data_root: Option<&Path>) -> Result<Resto
         asar_restored,
         exe_restored,
         server_restored,
+        server_cfg_restored,
+        server_rules_restored,
         legacy_server_restored,
     })
 }

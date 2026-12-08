@@ -210,8 +210,8 @@ pub fn write_backend_config(server_exe: &Path, offset: usize, config: CompressCo
     Ok(())
 }
 
-/// Overwrite an arbitrary equal-length byte range inside a binary file and fsync.
-/// Used solely to restore the original embedded UI ZIP when migrating from legacy `antigravity-lossless-paste`.
+/// Overwrite an arbitrary equal-length byte range inside a binary file, fsync, and read back
+/// to verify exact bytes on disk (used by legacy ZIP restoration and equal-length prompt-rule edits).
 pub fn write_range_in_place(target: &Path, offset: usize, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -228,6 +228,13 @@ pub fn write_range_in_place(target: &Path, offset: usize, bytes: &[u8]) -> Resul
     file.seek(SeekFrom::Start(offset as u64))?;
     file.write_all(bytes)?;
     file.sync_all()?;
+
+    let mut verify = vec![0u8; bytes.len()];
+    file.seek(SeekFrom::Start(offset as u64))?;
+    file.read_exact(&mut verify)?;
+    if verify != bytes {
+        bail!("范围 0x{offset:x}..0x{end:x} 写入后读回校验失败");
+    }
     Ok(())
 }
 
