@@ -207,7 +207,7 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
                 println!(
                     "  验证码规则放开：{}",
                     if enable_prompt_rules {
-                        "启用（等长改写 5 处规则副本）"
+                        "启用（等长改写内置规则副本）"
                     } else {
                         "关闭"
                     }

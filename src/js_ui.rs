@@ -5,9 +5,9 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression,
     AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, BindingPattern,
-    BindingProperty, CallExpression, Expression, FunctionBody, MemberExpression, NewExpression,
-    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, StringLiteral, SwitchStatement,
-    TemplateLiteral, VariableDeclarator,
+    BindingProperty, CallExpression, Expression, Function, FunctionBody, MemberExpression,
+    NewExpression, ObjectExpression, ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement,
+    StringLiteral, SwitchStatement, TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
@@ -421,12 +421,33 @@ impl Collector {
         });
     }
 
+    fn record_binary_concat(&mut self, bin: &BinaryExpression<'_>, kind: &'static str, priority: u8) {
+        if bin.operator != BinaryOperator::Addition {
+            return;
+        }
+        let Some(parts) = flatten_string_concat(bin) else {
+            return;
+        };
+        match build_concat_candidate(bin.span.start as usize, bin.span.end as usize, &parts, kind, priority) {
+            ConcatBuild::Candidate(cand) => self.record(cand),
+            ConcatBuild::RecurseExprs(exprs) => {
+                for expr in exprs {
+                    self.collect_display_expr(expr, kind, priority);
+                }
+            }
+            ConcatBuild::Skip => {}
+        }
+    }
+
     /// Recursively extract string/template literals from pure display-value expressions
-    /// (strings, templates, ternary branches, `&&` rhs, `||`/`??` rhs, arrays).
+    /// (strings, templates, `+` string concatenations, ternary branches, `&&` rhs, `||`/`??` rhs, arrays).
     fn collect_display_expr(&mut self, expr: &Expression<'_>, kind: &'static str, priority: u8) {
         match expr.without_parentheses() {
             Expression::StringLiteral(lit) => self.record_string(lit, kind, priority),
             Expression::TemplateLiteral(tpl) => self.record_template(tpl, kind, priority),
+            Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+                self.record_binary_concat(bin, kind, priority);
+            }
             Expression::ConditionalExpression(cond) => {
                 self.collect_display_expr(&cond.consequent, kind, priority);
                 self.collect_display_expr(&cond.alternate, kind, priority);
@@ -537,6 +558,24 @@ impl Collector {
             && obj_has_all_keys(obj, &["needsAttention", "running", "done", "killed"]);
 
         for prop_kind in &obj.properties {
+            if let ObjectPropertyKind::MethodProperty(method) = prop_kind {
+                if method.kind == ObjectMethodKind::Set {
+                    continue;
+                }
+                let Some(key_name) = prop_key_name(&method.key) else {
+                    continue;
+                };
+                if let Some(body) = &method.value.body {
+                    if is_display_formatter_prop(key_name) {
+                        self.collect_block_returns(&body.statements, "web:option", 68);
+                    } else if let Some(kind) = web_config_object_key_kind(key_name) {
+                        self.collect_block_returns(&body.statements, kind, 60);
+                    } else if is_notification && key_name == "body" {
+                        self.collect_block_returns(&body.statements, "web:notification", 65);
+                    }
+                }
+                continue;
+            }
             let ObjectPropertyKind::ObjectProperty(prop) = prop_kind else {
                 continue;
             };
@@ -588,7 +627,14 @@ impl Collector {
             let Some(kind) = web_config_object_key_kind(key_name) else {
                 continue;
             };
-            self.collect_display_expr(&prop.value, kind, 60);
+            if matches!(
+                prop.value.without_parentheses(),
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            ) {
+                self.collect_display_fn_returns(&prop.value, kind, 60);
+            } else {
+                self.collect_display_expr(&prop.value, kind, 60);
+            }
         }
     }
 
@@ -845,6 +891,19 @@ impl Collector {
                 if !looks_like_schema_or_grammar_object(obj) {
                     let is_notif = obj_has_any_key(obj, &["title"]) && obj_has_any_key(obj, &["body"]);
                     for pk in &obj.properties {
+                        if let ObjectPropertyKind::MethodProperty(method) = pk {
+                            if method.kind != ObjectMethodKind::Set
+                                && let Some(k) = prop_key_name(&method.key)
+                                && (k == "children"
+                                    || web_config_object_key_kind(k).is_some()
+                                    || is_display_formatter_prop(k)
+                                    || (is_notif && k == "body"))
+                                && let Some(body) = &method.value.body
+                            {
+                                mark_block_return_sinks(&body.statements, &mut self.direct_sinks);
+                            }
+                            continue;
+                        }
                         let ObjectPropertyKind::ObjectProperty(p) = pk else {
                             continue;
                         };
@@ -855,7 +914,15 @@ impl Collector {
                             || web_config_object_key_kind(k).is_some()
                             || (is_notif && k == "body")
                         {
-                            self.mark_display_expr_sinks(&p.value);
+                            if matches!(
+                                p.value.without_parentheses(),
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                mark_display_fn_return_sinks(&p.value, &mut self.direct_sinks);
+                            } else {
+                                self.mark_display_expr_sinks(&p.value);
+                            }
                         } else if is_display_formatter_prop(k) {
                             mark_display_fn_return_sinks(&p.value, &mut self.direct_sinks);
                         }
@@ -1016,6 +1083,7 @@ impl Collector {
             if case.consequent.is_empty() {
                 continue;
             }
+            let is_default = case.test.is_none();
             let mut has_return = false;
             for stmt in &case.consequent {
                 match stmt {
@@ -1024,7 +1092,11 @@ impl Collector {
                         let Some(arg) = &ret.argument else { return };
                         match arg.without_parentheses() {
                             Expression::StringLiteral(s) => {
-                                if !s.value.as_str().is_some_and(looks_like_display_enum_label) {
+                                let Some(sv) = s.value.as_str() else { return };
+                                if sv.is_empty() && is_default {
+                                    continue;
+                                }
+                                if !looks_like_display_enum_label(sv) {
                                     return;
                                 }
                                 literals.push(arg);
@@ -1032,12 +1104,21 @@ impl Collector {
                             Expression::TemplateLiteral(_) | Expression::ConditionalExpression(_) => {
                                 literals.push(arg);
                             }
+                            Expression::BinaryExpression(bin)
+                                if bin.operator == BinaryOperator::Addition
+                                    && flatten_string_concat(bin).is_some() =>
+                            {
+                                literals.push(arg);
+                            }
                             Expression::NullLiteral(_) => {}
-                            Expression::Identifier(id) if id.name == "undefined" => {}
+                            Expression::Identifier(id) if id.name == "undefined" || is_default => {}
                             Expression::UnaryExpression(u)
                                 if matches!(u.operator, oxc_ast::ast::UnaryOperator::Void) => {}
                             _ => return,
                         }
+                    }
+                    Statement::ThrowStatement(_) if is_default => {
+                        has_return = true;
                     }
                     Statement::BreakStatement(_) => {}
                     _ => return,
@@ -1052,6 +1133,33 @@ impl Collector {
         }
         for expr in literals {
             self.collect_display_expr(expr, "web:switch", 50);
+        }
+    }
+
+    fn handle_web_zero_arg_msg_fn(&mut self, func: &Function<'_>) {
+        if func.r#async
+            || func.generator
+            || !func.params.items.is_empty()
+            || func.params.rest.is_some()
+        {
+            return;
+        }
+        let Some(body) = &func.body else { return };
+        let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
+            return;
+        };
+        let Some(Expression::StringLiteral(lit)) =
+            ret.argument.as_ref().map(Expression::without_parentheses)
+        else {
+            return;
+        };
+        let Some(text) = lit.value.as_str() else {
+            return;
+        };
+        if is_human_ui_text(text, false)
+            && (text.contains(' ') || looks_like_display_enum_label(text))
+        {
+            self.record_string(lit, "web:msg_fn", 55);
         }
     }
 
@@ -1330,6 +1438,15 @@ impl<'a> Visit<'a> for Collector {
         walk::walk_assignment_expression(self, assign);
     }
 
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.scope == Scope::Web
+            && let Statement::FunctionDeclaration(func) = stmt
+        {
+            self.handle_web_zero_arg_msg_fn(func);
+        }
+        walk::walk_statement(self, stmt);
+    }
+
     fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
         if self.scope == Scope::Web {
             self.handle_web_switch_display(body);
@@ -1415,6 +1532,25 @@ fn extract_expr_cands_and_refs(
                 cands.push(c);
             }
         }
+        Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+            if let Some(parts) = flatten_string_concat(bin) {
+                match build_concat_candidate(
+                    bin.span.start as usize,
+                    bin.span.end as usize,
+                    &parts,
+                    kind,
+                    priority,
+                ) {
+                    ConcatBuild::Candidate(c) => cands.push(c),
+                    ConcatBuild::RecurseExprs(exprs) => {
+                        for e in exprs {
+                            extract_expr_cands_and_refs(e, kind, priority, cands, refs);
+                        }
+                    }
+                    ConcatBuild::Skip => {}
+                }
+            }
+        }
         Expression::Identifier(id) => {
             refs.push(id.name.to_string());
         }
@@ -1472,8 +1608,236 @@ fn obj_has_all_keys(obj: &ObjectExpression<'_>, names: &[&str]) -> bool {
 fn is_display_formatter_prop(key: &str) -> bool {
     matches!(
         key,
-        "resolveOptionToString" | "displayResolver" | "getOptionLabel" | "getOptionTooltip"
+        "resolveOptionToString"
+            | "displayResolver"
+            | "getOptionLabel"
+            | "getOptionTooltip"
+            | "getLabel"
+            | "getDescription"
+            | "getSubtitle"
+            | "getTooltip"
     )
+}
+
+enum ConcatPart<'a> {
+    Lit(&'a str),
+    Expr(&'a Expression<'a>),
+}
+
+enum ConcatBuild<'a> {
+    Candidate(Candidate),
+    RecurseExprs(Vec<&'a Expression<'a>>),
+    Skip,
+}
+
+fn static_string_value<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+    match expr.without_parentheses() {
+        Expression::StringLiteral(s) => s.value.as_str(),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+            t.quasis.first()?.value.cooked.as_ref()?.as_str()
+        }
+        _ => None,
+    }
+}
+
+fn is_string_producing_expr(expr: &Expression<'_>) -> bool {
+    match expr.without_parentheses() {
+        Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
+        Expression::ConditionalExpression(c) => {
+            is_string_producing_expr(&c.consequent) || is_string_producing_expr(&c.alternate)
+        }
+        _ => false,
+    }
+}
+
+fn add_chain_has_string_literal(expr: &Expression<'_>) -> bool {
+    if static_string_value(expr).is_some()
+        || matches!(expr.without_parentheses(), Expression::TemplateLiteral(_))
+    {
+        return true;
+    }
+    if let Expression::BinaryExpression(bin) = expr.without_parentheses()
+        && bin.operator == BinaryOperator::Addition
+    {
+        return add_chain_has_string_literal(&bin.left)
+            || static_string_value(&bin.right).is_some()
+            || matches!(bin.right.without_parentheses(), Expression::TemplateLiteral(_));
+    }
+    false
+}
+
+/// Flatten a left-associative `+` string concatenation chain into alternating static string
+/// literals and dynamic expressions, expanding inline `TemplateLiteral` operands while preserving
+/// arithmetic precedence for any leading numeric addition before the first string literal
+/// (e.g. `(a + b) + " items"` keeps `a + b` as one slot).
+fn flatten_string_concat<'a>(bin: &'a BinaryExpression<'a>) -> Option<Vec<ConcatPart<'a>>> {
+    if bin.operator != BinaryOperator::Addition {
+        return None;
+    }
+    fn push_expr<'a>(expr: &'a Expression<'a>, out: &mut Vec<ConcatPart<'a>>) -> bool {
+        match expr.without_parentheses() {
+            Expression::StringLiteral(s) => {
+                let Some(v) = s.value.as_str() else { return false };
+                out.push(ConcatPart::Lit(v));
+                true
+            }
+            Expression::TemplateLiteral(tpl) => {
+                for (i, quasi) in tpl.quasis.iter().enumerate() {
+                    let Some(cooked) = quasi.value.cooked.as_ref().and_then(|c| c.as_str()) else {
+                        return false;
+                    };
+                    if !cooked.is_empty() {
+                        out.push(ConcatPart::Lit(cooked));
+                    }
+                    if let Some(e) = tpl.expressions.get(i) {
+                        out.push(ConcatPart::Expr(e));
+                    }
+                }
+                true
+            }
+            _ => {
+                out.push(ConcatPart::Expr(expr));
+                true
+            }
+        }
+    }
+    fn walk_left<'a>(bin: &'a BinaryExpression<'a>, out: &mut Vec<ConcatPart<'a>>) -> bool {
+        if let Expression::BinaryExpression(left_bin) = bin.left.without_parentheses()
+            && left_bin.operator == BinaryOperator::Addition
+            && add_chain_has_string_literal(&bin.left)
+        {
+            if !walk_left(left_bin, out) {
+                return false;
+            }
+            return push_expr(&bin.right, out);
+        }
+        let left_anchor = static_string_value(&bin.left).is_some()
+            || matches!(bin.left.without_parentheses(), Expression::TemplateLiteral(_));
+        let right_anchor = static_string_value(&bin.right).is_some()
+            || matches!(bin.right.without_parentheses(), Expression::TemplateLiteral(_));
+        if left_anchor
+            || right_anchor
+            || (is_string_producing_expr(&bin.left) && is_string_producing_expr(&bin.right))
+        {
+            return push_expr(&bin.left, out) && push_expr(&bin.right, out);
+        }
+        false
+    }
+    let mut parts = Vec::new();
+    if !walk_left(bin, &mut parts) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn build_concat_candidate<'a>(
+    start: usize,
+    end: usize,
+    parts: &[ConcatPart<'a>],
+    kind: &'static str,
+    priority: u8,
+) -> ConcatBuild<'a> {
+    let mut pattern = String::new();
+    let mut expr_spans = Vec::new();
+    let mut dyn_exprs = Vec::new();
+    for part in parts {
+        match part {
+            ConcatPart::Lit(s) => {
+                if s.contains("{{") || s.contains("}}") {
+                    return ConcatBuild::Skip;
+                }
+                pattern.push_str(s);
+            }
+            ConcatPart::Expr(e) => {
+                let idx = expr_spans.len();
+                use std::fmt::Write as _;
+                let _ = write!(pattern, "{{{{{idx}}}}}");
+                let sp = e.span();
+                expr_spans.push((sp.start as usize, sp.end as usize));
+                dyn_exprs.push(*e);
+            }
+        }
+    }
+    if expr_spans.is_empty() {
+        return ConcatBuild::Candidate(Candidate {
+            start,
+            end,
+            text: pattern,
+            shape: CandidateShape::String,
+            kind,
+            priority,
+            expr_spans,
+            insert_label_prop: false,
+        });
+    }
+    if !is_human_ui_text(&pattern, true) {
+        return ConcatBuild::RecurseExprs(dyn_exprs);
+    }
+    ConcatBuild::Candidate(Candidate {
+        start,
+        end,
+        text: pattern,
+        shape: CandidateShape::Template,
+        kind,
+        priority,
+        expr_spans,
+        insert_label_prop: false,
+    })
+}
+
+fn mark_block_return_sinks(stmts: &[Statement<'_>], sinks: &mut HashSet<String>) {
+    fn collect_ident(e: &Expression<'_>, sinks: &mut HashSet<String>) {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => {
+                sinks.insert(id.name.to_string());
+            }
+            Expression::ConditionalExpression(c) => {
+                collect_ident(&c.consequent, sinks);
+                collect_ident(&c.alternate, sinks);
+            }
+            Expression::LogicalExpression(l) => {
+                use oxc_ast::ast::LogicalOperator;
+                if matches!(l.operator, LogicalOperator::Or | LogicalOperator::Coalesce) {
+                    collect_ident(&l.left, sinks);
+                }
+                collect_ident(&l.right, sinks);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(stmt: &Statement<'_>, sinks: &mut HashSet<String>) {
+        match stmt {
+            Statement::BlockStatement(b) => mark_block_return_sinks(&b.body, sinks),
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument {
+                    collect_ident(arg, sinks);
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        match stmt {
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument {
+                    collect_ident(arg, sinks);
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    mark_block_return_sinks(&c.consequent, sinks);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                walk_stmt(&ifs.consequent, sinks);
+                if let Some(alt) = &ifs.alternate {
+                    walk_stmt(alt, sinks);
+                }
+            }
+            Statement::BlockStatement(b) => mark_block_return_sinks(&b.body, sinks),
+            _ => {}
+        }
+    }
 }
 
 fn mark_display_fn_return_sinks(expr: &Expression<'_>, sinks: &mut HashSet<String>) {
@@ -1496,44 +1860,9 @@ fn mark_display_fn_return_sinks(expr: &Expression<'_>, sinks: &mut HashSet<Strin
             _ => {}
         }
     }
-    fn walk_stmts(stmts: &[Statement<'_>], sinks: &mut HashSet<String>) {
-        for stmt in stmts {
-            match stmt {
-                Statement::ReturnStatement(ret) => {
-                    if let Some(arg) = &ret.argument {
-                        collect_ident(arg, sinks);
-                    }
-                }
-                Statement::SwitchStatement(sw) => {
-                    for c in &sw.cases {
-                        walk_stmts(&c.consequent, sinks);
-                    }
-                }
-                Statement::IfStatement(ifs) => {
-                    walk_stmt(&ifs.consequent, sinks);
-                    if let Some(alt) = &ifs.alternate {
-                        walk_stmt(alt, sinks);
-                    }
-                }
-                Statement::BlockStatement(b) => walk_stmts(&b.body, sinks),
-                _ => {}
-            }
-        }
-    }
-    fn walk_stmt(stmt: &Statement<'_>, sinks: &mut HashSet<String>) {
-        match stmt {
-            Statement::BlockStatement(b) => walk_stmts(&b.body, sinks),
-            Statement::ReturnStatement(ret) => {
-                if let Some(arg) = &ret.argument {
-                    collect_ident(arg, sinks);
-                }
-            }
-            _ => {}
-        }
-    }
     match expr.without_parentheses() {
         Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
-            ArrowFunctionBody::FunctionBody(body) => walk_stmts(&body.statements, sinks),
+            ArrowFunctionBody::FunctionBody(body) => mark_block_return_sinks(&body.statements, sinks),
             other => {
                 if let Some(expr) = other.as_expression() {
                     collect_ident(expr, sinks);
@@ -1542,7 +1871,7 @@ fn mark_display_fn_return_sinks(expr: &Expression<'_>, sinks: &mut HashSet<Strin
         },
         Expression::FunctionExpression(func) => {
             if let Some(body) = &func.body {
-                walk_stmts(&body.statements, sinks);
+                mark_block_return_sinks(&body.statements, sinks);
             }
         }
         _ => {}
@@ -1803,7 +2132,9 @@ fn looks_like_display_enum_label(s: &str) -> bool {
     let Some(first) = t.chars().next() else {
         return false;
     };
-    if !first.is_ascii_uppercase() {
+    let valid_start = first.is_ascii_uppercase()
+        || (first.is_ascii_digit() && t.contains(' ') && t.bytes().any(|b| b.is_ascii_alphabetic()));
+    if !valid_start {
         return false;
     }
     // Reject ALL_CAPS constants like `ALWAYS_PROCEED` or `EAGER`.
@@ -1935,20 +2266,35 @@ pub fn is_human_ui_text(raw: &str, is_template: bool) -> bool {
     if looks_like_css_class_list(s) {
         return false;
     }
-    // Reject SVG path data like "M12 2L4 5v6..."
-    if (s.starts_with('M') || s.starts_with('m'))
-        && s.len() > 8
-        && s.bytes().all(|b| {
-            b.is_ascii_digit()
+    // Reject SVG path data like "M12 2L4 5v6..." (including multi-line or templated KaTeX paths).
+    if (s.starts_with('M') || s.starts_with('m')) && s.len() > 8 {
+        let mut is_svg_path = true;
+        let mut j = 0;
+        let sb = s.as_bytes();
+        while j < sb.len() {
+            if is_template && j + 1 < sb.len() && sb[j] == b'{' && sb[j + 1] == b'{'
+                && let Some(rel) = s[j + 2..].find("}}")
+            {
+                j += 4 + rel;
+                continue;
+            }
+            let b = sb[j];
+            if !(b.is_ascii_digit()
                 || matches!(
                     b,
-                    b' ' | b',' | b'.' | b'-' | b'M' | b'm' | b'L' | b'l' | b'H' | b'h' | b'V'
-                        | b'v' | b'C' | b'c' | b'S' | b's' | b'Q' | b'q' | b'T' | b't' | b'A'
-                        | b'a' | b'Z' | b'z'
-                )
-        })
-    {
-        return false;
+                    b' ' | b'\n' | b'\r' | b'\t' | b',' | b'.' | b'-' | b'M' | b'm' | b'L' | b'l'
+                        | b'H' | b'h' | b'V' | b'v' | b'C' | b'c' | b'S' | b's' | b'Q' | b'q'
+                        | b'T' | b't' | b'A' | b'a' | b'Z' | b'z'
+                ))
+            {
+                is_svg_path = false;
+                break;
+            }
+            j += 1;
+        }
+        if is_svg_path {
+            return false;
+        }
     }
     true
 }
@@ -2110,5 +2456,82 @@ function opts(c) {
         assert!(patched.contains(r#""侧边面板" : "内置浏览器""#));
         assert!(patched.contains(r#"return "外部浏览器""#));
         assert!(patched.contains(r#"h ? "详细" : "默认""#));
+    }
+
+    #[test]
+    fn extracts_binary_concat_getters_msg_fns_and_extended_switches() {
+        let mut src = String::new();
+        for _ in 0..10 {
+            src.push_str(r#"F.createElement("div",null,"Item");"#);
+        }
+        src.push_str(
+            r#"
+function Onc(){return"Account"}
+function fK(){return"Controls the actions the agent can take."}
+function P9b(){return"globalThis.__agyPageAgent.getLocationHref()"}
+function yte(){return"grid"}
+function days(a){switch(a){case 0:return"Never";case 7:return"7 days";case 14:return"14 days";default:return"3 days"}}
+function screenName(a){switch(a){case "Provide Feedback":return"Give Feedback";case "Account":return"Account";default:return a}}
+function cap(a){switch(a){case "LIMIT":return"Conversation limit reached";case "PLAN":return"Plan upgrade required";default:throw Error("bad")}}
+const obj = {
+  get label(){return"Accept Step"},
+  get description(){return"A shell setup script."},
+  overrides: { getLabel: () => "Open File Search" },
+  description: a => a ? "Built-in browser" : "External browser",
+};
+function View({ n, x, y, name }) {
+  var btn = "Add (" + String(n) + ")";
+  var sum = (x + y) + " items left";
+  return F.createElement("div", { "aria-label": "Account: " + name }, btn, sum);
+}
+"#,
+        );
+        let mut dict = Dictionary::default();
+        dict.exact.insert("Account".into(), "账号".into());
+        dict.exact.insert("Controls the actions the agent can take.".into(), "控制智能体可执行的操作。".into());
+        dict.exact.insert("Never".into(), "从不".into());
+        dict.exact.insert("7 days".into(), "7 天".into());
+        dict.exact.insert("14 days".into(), "14 天".into());
+        dict.exact.insert("3 days".into(), "3 天".into());
+        dict.exact.insert("Give Feedback".into(), "提交反馈".into());
+        dict.exact.insert("Conversation limit reached".into(), "已达对话上限".into());
+        dict.exact.insert("Plan upgrade required".into(), "需要升级方案".into());
+        dict.exact.insert("Accept Step".into(), "接受步骤".into());
+        dict.exact.insert("A shell setup script.".into(), "Shell 启动脚本。".into());
+        dict.exact.insert("Open File Search".into(), "打开文件搜索".into());
+        dict.exact.insert("Built-in browser".into(), "内置浏览器".into());
+        dict.exact.insert("External browser".into(), "外部浏览器".into());
+        dict.templates.insert("Add ({{0}})".into(), "添加（{{0}}）".into());
+        dict.templates.insert("{{0}} items left".into(), "剩余 {{0}} 项".into());
+        dict.templates.insert("Account: {{0}}".into(), "账号：{{0}}".into());
+
+        let (patched, _) = patch(&src, Scope::Web, false, &dict).unwrap();
+        assert!(patched.contains(r#"function Onc(){return"账号"}"#));
+        assert!(patched.contains(r#"function fK(){return"控制智能体可执行的操作。"}"#));
+        assert!(patched.contains(r#"globalThis.__agyPageAgent.getLocationHref()"#));
+        assert!(patched.contains(r#"function yte(){return"grid"}"#));
+        assert!(patched.contains(r#"case 7:return"7 天""#));
+        assert!(patched.contains(r#"case "Provide Feedback":return"提交反馈""#));
+        assert!(patched.contains(r#"case "LIMIT":return"已达对话上限""#));
+        assert!(patched.contains(r#"get label(){return"接受步骤"}"#));
+        assert!(patched.contains(r#"getLabel: () => "打开文件搜索""#));
+        assert!(patched.contains(r#""内置浏览器" : "外部浏览器""#));
+        assert!(patched.contains("var btn = `添加（${String(n)}）`;"));
+        assert!(patched.contains("var sum = `剩余 ${(x + y)} 项`;"));
+        assert!(patched.contains(r#""aria-label": `账号：${name}`"#));
+
+        // Mixed TemplateLiteral + StringLiteral concatenation (e.g. desktop dialogs)
+        let desk = r#"dialog.showMessageBox({ detail: `Page from ${host}. ` + "Allow access?" });"#;
+        let mut d2 = Dictionary::default();
+        d2.templates
+            .insert("Page from {{0}}. Allow access?".into(), "来自 {{0}} 的页面。是否允许访问？".into());
+        let (p2, _) = patch(desk, Scope::Desktop, false, &d2).unwrap();
+        assert!(p2.contains("detail: `来自 ${host} 的页面。是否允许访问？`"));
+
+        // Multi-line templated SVG path data (KaTeX) must be rejected as non-UI text.
+        assert!(!is_human_ui_text(
+            "M145 15 v585 v{{0}} v585 c2.667,10,9.667,15,21,15\nc10,0,16.667,-5,20,-15z",
+            true
+        ));
     }
 }

@@ -318,8 +318,10 @@ pub fn patch_main_js(source: &str) -> Result<(String, LosslessUiStats)> {
             }
             SiteKind::DataUrl => {
                 stats.data_url_sites += 1;
+                let (a1s, a1e) = site.arg1_span.context("无损粘贴 dataUrl 位点缺少 MIME 参数")?;
+                let arg1 = &source[a1s..a1e];
                 format!(
-                    "((_u,_m)=>{{var _r=typeof _u===\"string\"&&/^data:([^;,]+);base64,(.+)$/.exec(_u);if(_r&&_r[1].toLowerCase()!==\"image/svg+xml\"){{var _s=atob(_r[2]),_a=new Uint8Array(_s.length);for(var _i=0;_i<_s.length;_i++)_a[_i]=_s.charCodeAt(_i);return Promise.resolve({{inlineData:_a,mimeType:_r[1]||_m}});}}return {callee}(_u,_m,1048576,1024);}})({arg0},\"image/png\")"
+                    "((_u,_m)=>{{var _r=typeof _u===\"string\"&&/^data:([^;,]+);base64,(.+)$/.exec(_u);if(_r&&_r[1].toLowerCase()!==\"image/svg+xml\"){{var _s=atob(_r[2]),_a=new Uint8Array(_s.length);for(var _i=0;_i<_s.length;_i++)_a[_i]=_s.charCodeAt(_i);return Promise.resolve({{inlineData:_a,mimeType:_r[1]||_m||\"image/png\"}});}}return {callee}(_u,_m,1048576,1024);}})({arg0},{arg1})"
                 )
             }
         };
@@ -375,6 +377,7 @@ struct CompressSite {
     callee_end: usize,
     arg0_start: usize,
     arg0_end: usize,
+    arg1_span: Option<(usize, usize)>,
 }
 
 struct SiteFinder {
@@ -385,6 +388,10 @@ impl<'a> Visit<'a> for SiteFinder {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(kind) = classify_compress_call(call) {
             let arg0_span = call.arguments[0].as_expression().unwrap().span();
+            let arg1_span = matches!(kind, SiteKind::DataUrl).then(|| {
+                let sp = call.arguments[1].as_expression().unwrap().span();
+                (sp.start as usize, sp.end as usize)
+            });
             let callee_span = call.callee.span();
             self.sites.push(CompressSite {
                 kind,
@@ -394,6 +401,7 @@ impl<'a> Visit<'a> for SiteFinder {
                 callee_end: callee_span.end as usize,
                 arg0_start: arg0_span.start as usize,
                 arg0_end: arg0_span.end as usize,
+                arg1_span,
             });
             return;
         }
@@ -422,7 +430,7 @@ fn classify_compress_call(call: &CallExpression<'_>) -> Option<SiteKind> {
         }
         [a0, a1, a2, a3]
             if a0.as_expression().is_some()
-                && is_string_arg(a1, "image/png")
+                && a1.as_expression().is_some()
                 && is_numeric_arg(a2, FRONTEND_MAX_BYTES)
                 && is_numeric_arg(a3, FRONTEND_MAX_SIDE) =>
         {
@@ -436,13 +444,6 @@ fn is_numeric_arg(arg: &Argument<'_>, expected: f64) -> bool {
     matches!(
         arg.as_expression().map(Expression::without_parentheses),
         Some(Expression::NumericLiteral(n)) if n.value.to_bits() == expected.to_bits()
-    )
-}
-
-fn is_string_arg(arg: &Argument<'_>, expected: &str) -> bool {
-    matches!(
-        arg.as_expression().map(Expression::without_parentheses),
-        Some(Expression::StringLiteral(s)) if s.value.as_str() == Some(expected)
     )
 }
 
@@ -506,21 +507,25 @@ mod tests {
     #[test]
     fn patches_only_full_image_compression_sites_and_keeps_thumbnails() {
         let src = r#"
-async function run(file, url) {
+async function run(file, url, mime) {
   const main = await oEb(file, 1048576, 1024);
   const thumb = await oEb(file, 10240, 320);
   const data = await iQ(url, "image/png", 1048576, 1024);
+  const dataDyn = await aN(url, mime, 1048576, 1024);
   const dataThumb = await iQ(url, "image/png", 10240, 320);
-  return { main, thumb, data, dataThumb };
+  const dataDynThumb = await aN(url, mime, 10240, 320);
+  return { main, thumb, data, dataDyn, dataThumb, dataDynThumb };
 }
 "#;
         let (patched, stats) = patch_main_js(src).unwrap();
         assert_eq!(stats.file_sites, 1);
-        assert_eq!(stats.data_url_sites, 1);
+        assert_eq!(stats.data_url_sites, 2);
         assert!(!stats.already_patched);
         assert!(patched.contains(UI_MARKER));
         assert!(patched.contains("oEb(file, 10240, 320)"));
         assert!(patched.contains(r#"iQ(url, "image/png", 10240, 320)"#));
+        assert!(patched.contains("aN(url, mime, 10240, 320)"));
+        assert!(patched.contains("(url,mime)"));
         assert!(patched.contains("image/svg+xml"));
 
         // Second call is idempotent

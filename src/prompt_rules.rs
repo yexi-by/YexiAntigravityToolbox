@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::lossless::write_range_in_place;
 
-/// One copy of the rule inside `language_server.exe`.
+fn default_max_hits() -> usize {
+    1
+}
+
+/// One copy (or bounded set of identical compiled copies) of a rule inside `language_server.exe`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RulePatch {
     /// Stable identifier stored in receipts.
@@ -25,9 +29,14 @@ pub struct RulePatch {
     pub find: String,
     /// Equal-length replacement text.
     pub replace: String,
+    /// Maximum allowed identical binary copies (defaults to `1`; e.g. Go constants inlined into
+    /// multiple prompt variants may allow up to `3`). Exceeding this or mixing stock + allowed
+    /// states is treated as `Ambiguous` and aborts before writing.
+    #[serde(default = "default_max_hits")]
+    pub max_hits: usize,
 }
 
-/// All five copies, in the order they are reported and restored.
+/// All configured rule groups, in the order they are reported and restored.
 #[derive(Debug, Clone)]
 pub struct RuleSet {
     pub rules: Vec<RulePatch>,
@@ -91,21 +100,21 @@ pub struct AllowOutcome {
     pub mutations: Vec<RuleMutation>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocatedState {
-    Stock(usize),
-    Allowed(usize),
+    Stock(Vec<usize>),
+    Allowed(Vec<usize>),
     Missing,
     Ambiguous(usize),
 }
 
 impl LocatedState {
-    fn as_rule_state(self) -> RuleState {
+    fn as_rule_state(&self) -> RuleState {
         match self {
             LocatedState::Stock(_) => RuleState::Stock,
             LocatedState::Allowed(_) => RuleState::Allowed,
             LocatedState::Missing => RuleState::Missing,
-            LocatedState::Ambiguous(n) => RuleState::Ambiguous(n),
+            LocatedState::Ambiguous(n) => RuleState::Ambiguous(*n),
         }
     }
 }
@@ -138,6 +147,9 @@ pub fn load_rules() -> Result<RuleSet> {
         if r.find.as_bytes() == r.replace.as_bytes() {
             bail!("prompt_rules.json 条目 {id} 的替换文字与原文相同");
         }
+        if r.max_hits == 0 {
+            bail!("prompt_rules.json 条目 {id} 的 max_hits 必须 >= 1");
+        }
         Ok(r)
     };
 
@@ -147,6 +159,7 @@ pub fn load_rules() -> Result<RuleSet> {
         label: "转义副本".into(),
         find: escape_go_template(&main.find),
         replace: escape_go_template(&main.replace),
+        max_hits: main.max_hits,
     };
 
     Ok(RuleSet {
@@ -155,6 +168,7 @@ pub fn load_rules() -> Result<RuleSet> {
             main_escaped,
             get("subagent")?,
             get("browser")?,
+            get("browser_delegate")?,
             get("desktop")?,
         ],
     })
@@ -180,10 +194,11 @@ fn find_all(data: &[u8], needle: &[u8]) -> Vec<usize> {
 fn locate_rule(data: &[u8], rule: &RulePatch) -> LocatedState {
     let stock = find_all(data, rule.find.as_bytes());
     let allowed = find_all(data, rule.replace.as_bytes());
+    let limit = rule.max_hits.max(1);
     match (stock.len(), allowed.len()) {
-        (1, 0) => LocatedState::Stock(stock[0]),
-        (0, 1) => LocatedState::Allowed(allowed[0]),
         (0, 0) => LocatedState::Missing,
+        (s, 0) if s <= limit => LocatedState::Stock(stock),
+        (0, a) if a <= limit => LocatedState::Allowed(allowed),
         (s, a) => LocatedState::Ambiguous(s + a),
     }
 }
@@ -219,13 +234,13 @@ pub fn inspect<'a>(
 /// Returns `Err` on any ambiguous match (before writing) or I/O error (rolling back any earlier
 /// writes in this call).
 pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOutcome> {
-    let mut plan: Vec<(&RulePatch, usize)> = Vec::new();
+    let mut plan: Vec<(&RulePatch, Vec<usize>)> = Vec::new();
     let mut outcome = AllowOutcome::default();
 
     for rule in &rules.rules {
         match locate_rule(data, rule) {
-            LocatedState::Stock(off) => {
-                plan.push((rule, off));
+            LocatedState::Stock(offs) => {
+                plan.push((rule, offs));
                 outcome.active.push(rule.id.clone());
                 outcome.active_labels.push(rule.label.clone());
             }
@@ -242,19 +257,21 @@ pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOut
         }
     }
 
-    for (rule, off) in plan {
-        let written = rule.replace.as_bytes().to_vec();
-        let previous = rule.find.as_bytes().to_vec();
-        if let Err(err) = write_range_in_place(server, off, &written) {
-            let _ = rollback_mutations(server, &outcome.mutations);
-            return Err(err);
+    for (rule, offs) in plan {
+        for off in offs {
+            let written = rule.replace.as_bytes().to_vec();
+            let previous = rule.find.as_bytes().to_vec();
+            if let Err(err) = write_range_in_place(server, off, &written) {
+                let _ = rollback_mutations(server, &outcome.mutations);
+                return Err(err);
+            }
+            outcome.mutations.push(RuleMutation {
+                id: rule.id.clone(),
+                offset: off,
+                written,
+                previous,
+            });
         }
-        outcome.mutations.push(RuleMutation {
-            id: rule.id.clone(),
-            offset: off,
-            written,
-            previous,
-        });
     }
     Ok(outcome)
 }
@@ -263,10 +280,10 @@ pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOut
 /// Returns the exact mutations written to disk (empty when already stock).
 /// Fails on any ambiguous match before writing, and rolls back earlier writes on I/O error.
 pub fn restore_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<Vec<RuleMutation>> {
-    let mut plan: Vec<(&RulePatch, usize)> = Vec::new();
+    let mut plan: Vec<(&RulePatch, Vec<usize>)> = Vec::new();
     for rule in &rules.rules {
         match locate_rule(data, rule) {
-            LocatedState::Allowed(off) => plan.push((rule, off)),
+            LocatedState::Allowed(offs) => plan.push((rule, offs)),
             LocatedState::Stock(_) | LocatedState::Missing => {}
             LocatedState::Ambiguous(n) => bail!(
                 "规则副本「{}」（{}）在 language_server.exe 中命中 {n} 处，已中止还原以避免误改",
@@ -277,19 +294,21 @@ pub fn restore_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<Vec<Ru
     }
 
     let mut mutations = Vec::new();
-    for (rule, off) in plan {
-        let written = rule.find.as_bytes().to_vec();
-        let previous = rule.replace.as_bytes().to_vec();
-        if let Err(err) = write_range_in_place(server, off, &written) {
-            let _ = rollback_mutations(server, &mutations);
-            return Err(err);
+    for (rule, offs) in plan {
+        for off in offs {
+            let written = rule.find.as_bytes().to_vec();
+            let previous = rule.replace.as_bytes().to_vec();
+            if let Err(err) = write_range_in_place(server, off, &written) {
+                let _ = rollback_mutations(server, &mutations);
+                return Err(err);
+            }
+            mutations.push(RuleMutation {
+                id: rule.id.clone(),
+                offset: off,
+                written,
+                previous,
+            });
         }
-        mutations.push(RuleMutation {
-            id: rule.id.clone(),
-            offset: off,
-            written,
-            previous,
-        });
     }
     Ok(mutations)
 }
@@ -319,10 +338,11 @@ mod tests {
     #[test]
     fn embedded_rules_are_equal_length_and_distinct() {
         let rs = load_rules().unwrap();
-        assert_eq!(rs.rules.len(), 5);
+        assert_eq!(rs.rules.len(), 6);
         for r in &rs.rules {
             assert_eq!(r.find.len(), r.replace.len(), "{}", r.id);
             assert_ne!(r.find, r.replace, "{}", r.id);
+            assert!(r.max_hits >= 1, "{}", r.id);
         }
         let main = &rs.rules[0];
         let escaped = &rs.rules[1];
@@ -348,7 +368,7 @@ mod tests {
         assert_eq!(rows[3].1, RuleState::Missing);
         assert_eq!(stats.stock, 1);
         assert_eq!(stats.allowed, 1);
-        assert_eq!(stats.missing, 3);
+        assert_eq!(stats.missing, rs.rules.len() - 2);
         assert!(stats.any_allowed());
         assert!(!stats.fully_allowed());
 
@@ -369,6 +389,49 @@ mod tests {
             RuleState::Ambiguous(2),
             "stock and replacement both appearing must be treated as ambiguous"
         );
+    }
+
+    #[test]
+    fn multi_copy_rule_rewrites_and_restores_all_copies_within_max_hits() {
+        let rs = load_rules().unwrap();
+        let desktop = rs.rules.iter().find(|r| r.id == "desktop").unwrap();
+        assert_eq!(desktop.max_hits, 3);
+
+        let mut bin = b"A_".to_vec();
+        for _ in 0..3 {
+            bin.extend_from_slice(desktop.find.as_bytes());
+            bin.extend_from_slice(b"_SEP_");
+        }
+        assert_eq!(rule_state(&bin, desktop), RuleState::Stock);
+
+        let path = std::env::temp_dir().join(format!(
+            "yexi-prompt-rules-multi-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bin).unwrap();
+
+        let out = allow_all(&path, &bin, &rs).unwrap();
+        assert_eq!(out.active, vec!["desktop".to_string()]);
+        assert_eq!(out.mutations.len(), 3);
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), bin.len());
+        assert_eq!(rule_state(&after, desktop), RuleState::Allowed);
+
+        let restored = restore_all(&path, &after, &rs).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), bin);
+
+        // 4 copies (> max_hits=3) must be treated as ambiguous
+        let mut too_many = bin.clone();
+        too_many.extend_from_slice(desktop.find.as_bytes());
+        assert_eq!(rule_state(&too_many, desktop), RuleState::Ambiguous(4));
+
+        // Mixed stock + allowed copies must be treated as ambiguous
+        let mut mixed = desktop.find.as_bytes().to_vec();
+        mixed.extend_from_slice(desktop.replace.as_bytes());
+        assert_eq!(rule_state(&mixed, desktop), RuleState::Ambiguous(2));
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

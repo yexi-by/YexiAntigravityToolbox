@@ -272,11 +272,15 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
     assert_eq!(sum.lossless_ui.data_url_sites, 1);
     assert_eq!(fs::read(&install.executable).unwrap(), fx.orig_exe);
 
-    // Server file length must remain strictly identical; embedded ZIP stays untouched; 32B + 5 rules changed.
+    // Server file length must remain strictly identical; embedded ZIP stays untouched; 32B + prompt rules changed.
+    let total_rules = yexi_antigravity_toolbox::prompt_rules::load_rules()
+        .unwrap()
+        .rules
+        .len();
     let srv_after = fs::read(&install.server).unwrap();
     assert_eq!(srv_after.len(), fx.orig_srv.len());
     assert_eq!(&srv_after[fx.zip_start..fx.zip_end], fx.orig_zip.as_slice());
-    assert_eq!(rule_states(&srv_after), (0, 5, 0));
+    assert_eq!(rule_states(&srv_after), (0, total_rules, 0));
     assert_eq!(
         inspect_backend_bytes(&srv_after, Some(fx.cfg_offset)),
         BackendStatus::Patched {
@@ -416,7 +420,7 @@ fn combined_apply_mode_switching_and_byte_identical_restore() {
     assert!(r.asar_restored);
     assert!(r.server_restored);
     assert!(r.server_cfg_restored);
-    assert_eq!(r.server_rules_restored, 5);
+    assert_eq!(r.server_rules_restored, total_rules);
     assert!(!r.exe_restored);
     assert_eq!(fs::read(&install.asar).unwrap(), fx.orig_asar);
     assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
@@ -592,11 +596,12 @@ fn prompt_rules_toggle_is_equal_length_and_restores_byte_identical() {
     let data_dir = tmp.path().join("data");
     let fx = create_fixture(&app_dir, true);
     let rules = prompt_rules::load_rules().unwrap();
+    let total_rules = rules.rules.len();
 
     let install = Installation::from_root(&app_dir).unwrap();
-    assert_eq!(rule_states(&fx.orig_srv), (5, 0, 0));
+    assert_eq!(rule_states(&fx.orig_srv), (total_rules, 0, 0));
 
-    // Dry-run projects 5/5 allowed without writing anything.
+    // Dry-run projects all rules allowed without writing anything.
     let dry = patcher::apply(
         &install,
         &sample_dict("关闭"),
@@ -611,8 +616,8 @@ fn prompt_rules_toggle_is_equal_length_and_restores_byte_identical() {
     )
     .unwrap();
     assert!(dry.dry_run);
-    assert_eq!(dry.prompt_rule_stats.allowed, 5);
-    assert_eq!(dry.prompt_rule_labels.len(), 5);
+    assert_eq!(dry.prompt_rule_stats.allowed, total_rules);
+    assert_eq!(dry.prompt_rule_labels.len(), total_rules);
     assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
 
     // Enable only the prompt-rule feature (no zh, no lossless), even with fuse enforced:
@@ -631,14 +636,14 @@ fn prompt_rules_toggle_is_equal_length_and_restores_byte_identical() {
     .unwrap();
     assert!(sum.prompt_rules_enabled);
     assert!(!sum.exe_patched);
-    assert_eq!(sum.prompt_rule_labels.len(), 5);
+    assert_eq!(sum.prompt_rule_labels.len(), total_rules);
     assert_eq!(fs::read(&install.asar).unwrap(), fx.orig_asar);
     assert_eq!(fs::read(&install.executable).unwrap(), fx.orig_exe);
     assert!(!install.override_meta_path().exists());
 
     let after = fs::read(&install.server).unwrap();
     assert_eq!(after.len(), fx.orig_srv.len(), "file length must not change");
-    assert_eq!(rule_states(&after), (0, 5, 0));
+    assert_eq!(rule_states(&after), (0, total_rules, 0));
     for rule in &rules.rules {
         assert_eq!(rule_state(&after, rule), RuleState::Allowed, "{}", rule.id);
     }
@@ -653,12 +658,15 @@ fn prompt_rules_toggle_is_equal_length_and_restores_byte_identical() {
     assert!(st.prompt_rule_stats.fully_allowed());
     assert!(!st.server_hash_mismatch);
     assert!(st.active_receipt.as_ref().unwrap().prompt_rules_enabled);
-    assert_eq!(st.active_receipt.as_ref().unwrap().prompt_rules_applied.len(), 5);
+    assert_eq!(
+        st.active_receipt.as_ref().unwrap().prompt_rules_applied.len(),
+        total_rules
+    );
 
-    // Verify reports all 5 rules as allowed.
+    // Verify reports all rules as allowed.
     let vrep = patcher::verify(&install, &sample_dict("关闭"), Some(&data_dir)).unwrap();
-    assert_eq!(vrep.prompt_rule_stats.allowed, 5);
-    assert_eq!(vrep.prompt_rules.len(), 5);
+    assert_eq!(vrep.prompt_rule_stats.allowed, total_rules);
+    assert_eq!(vrep.prompt_rules.len(), total_rules);
     assert!(vrep.prompt_rules.iter().all(|r| r.state == RuleState::Allowed));
 
     // Re-applying is idempotent and emits no spurious rewrite notice.
@@ -729,12 +737,12 @@ fn prompt_rules_toggle_is_equal_length_and_restores_byte_identical() {
     assert!(!r.exe_restored);
     assert!(r.server_restored);
     assert!(!r.server_cfg_restored);
-    assert_eq!(r.server_rules_restored, 5);
+    assert_eq!(r.server_rules_restored, total_rules);
     assert_eq!(fs::read(&install.server).unwrap(), fx.orig_srv);
-    assert_eq!(rule_states(&fs::read(&install.server).unwrap()), (5, 0, 0));
+    assert_eq!(rule_states(&fs::read(&install.server).unwrap()), (total_rules, 0, 0));
 
     let vrep_after = patcher::verify(&install, &sample_dict("关闭"), Some(&data_dir)).unwrap();
-    assert_eq!(vrep_after.prompt_rule_stats.stock, 5);
+    assert_eq!(vrep_after.prompt_rule_stats.stock, total_rules);
     assert_eq!(vrep_after.prompt_rule_stats.allowed, 0);
 }
 
@@ -745,6 +753,7 @@ fn prompt_rules_refuse_to_write_when_stock_text_is_ambiguous_or_absent() {
     };
 
     let rules = prompt_rules::load_rules().unwrap();
+    let total_rules = rules.rules.len();
     let main = &rules.rules[0];
     let tmp = TempDir::new("prompt-rules-unsafe");
 
@@ -761,17 +770,17 @@ fn prompt_rules_refuse_to_write_when_stock_text_is_ambiguous_or_absent() {
     assert!(restore_all(&path, &dup, &rules).is_err());
     assert_eq!(fs::read(&path).unwrap(), dup, "nothing may be written");
 
-    // Absent: no rule text at all -> 0 mutations, all 5 skipped, nothing written.
+    // Absent: no rule text at all -> 0 mutations, all skipped, nothing written.
     let bare = b"HDR_ONLY_TAIL".to_vec();
     let path = tmp.path().join("bare.bin");
     fs::write(&path, &bare).unwrap();
     let out_bare = allow_all(&path, &bare, &rules).unwrap();
     assert!(out_bare.active.is_empty());
     assert!(out_bare.mutations.is_empty());
-    assert_eq!(out_bare.skipped.len(), 5);
+    assert_eq!(out_bare.skipped.len(), total_rules);
     assert_eq!(fs::read(&path).unwrap(), bare);
 
-    // Partial: one copy present, four absent -> only the present one is rewritten.
+    // Partial: one copy present, others absent -> only the present one is rewritten.
     let mut part = b"HDR".to_vec();
     part.extend_from_slice(main.find.as_bytes());
     let path = tmp.path().join("part.bin");
@@ -779,7 +788,7 @@ fn prompt_rules_refuse_to_write_when_stock_text_is_ambiguous_or_absent() {
     let out_part = allow_all(&path, &part, &rules).unwrap();
     assert_eq!(out_part.active, vec!["main".to_string()]);
     assert_eq!(out_part.mutations.len(), 1);
-    assert_eq!(out_part.skipped.len(), 4);
+    assert_eq!(out_part.skipped.len(), total_rules - 1);
     let out = fs::read(&path).unwrap();
     assert_eq!(out.len(), part.len());
     assert!(
@@ -791,7 +800,7 @@ fn prompt_rules_refuse_to_write_when_stock_text_is_ambiguous_or_absent() {
     let out_again = allow_all(&path, &out, &rules).unwrap();
     assert_eq!(out_again.active, vec!["main".to_string()]);
     assert!(out_again.mutations.is_empty());
-    assert_eq!(out_again.skipped.len(), 4);
+    assert_eq!(out_again.skipped.len(), total_rules - 1);
 }
 
 #[test]
@@ -799,8 +808,9 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
     use yexi_antigravity_toolbox::prompt_rules;
 
     let rules = prompt_rules::load_rules().unwrap();
+    let total_rules = rules.rules.len();
 
-    // Case 1: Only 1 of 5 rule copies exists (4 missing).
+    // Case 1: Only 1 rule exists (rest missing).
     let tmp1 = TempDir::new("prompt-rules-partial");
     let app1 = tmp1.path().join("app");
     let data1 = tmp1.path().join("data");
@@ -808,7 +818,7 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
     let mut partial_srv = fx1.orig_srv.clone();
     for rule in &rules.rules[1..] {
         let off = find_unique(&partial_srv, rule.find.as_bytes());
-        partial_srv[off] ^= 0x20; // drift wording on 4 copies
+        partial_srv[off] ^= 0x20; // drift wording on remaining copies
     }
     fs::write(app1.join("resources").join("bin").join("language_server.exe"), &partial_srv)
         .unwrap();
@@ -822,7 +832,7 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
     )
     .unwrap();
     assert_eq!(sum1.prompt_rule_stats.allowed, 1);
-    assert_eq!(sum1.prompt_rule_stats.missing, 4);
+    assert_eq!(sum1.prompt_rule_stats.missing, total_rules - 1);
     assert_eq!(sum1.prompt_rule_labels, vec![rules.rules[0].label.clone()]);
 
     let st1 = patcher::status(&install1, Some(&data1)).unwrap();
@@ -838,7 +848,7 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
     assert_eq!(r1.server_rules_restored, 1);
     assert_eq!(fs::read(&install1.server).unwrap(), partial_srv);
 
-    // Case 2: All 5 rule copies missing (official wording drift).
+    // Case 2: All rule copies missing (official wording drift).
     let tmp2 = TempDir::new("prompt-rules-all-missing");
     let app2 = tmp2.path().join("app");
     let data2 = tmp2.path().join("data");
@@ -872,7 +882,7 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
         assert_eq!(fs::read(&install2.server).unwrap(), drifted_srv);
     }
 
-    // Combined apply skips all 5 missing rules with notice and STILL applies zh + lossless cleanly.
+    // Combined apply skips all missing rules with notice and STILL applies zh + lossless cleanly.
     let sum2 = patcher::apply(
         &install2,
         &sample_dict("关闭"),
@@ -881,7 +891,7 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
     )
     .unwrap();
     assert_eq!(sum2.prompt_rule_stats.allowed, 0);
-    assert_eq!(sum2.prompt_rule_stats.missing, 5);
+    assert_eq!(sum2.prompt_rule_stats.missing, total_rules);
     assert!(sum2.prompt_rule_labels.is_empty());
     assert!(sum2.notices.iter().any(|n| n.contains("未找到")));
 
