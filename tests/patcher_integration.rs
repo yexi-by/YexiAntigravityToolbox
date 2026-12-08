@@ -915,6 +915,79 @@ fn prompt_rules_partial_and_all_missing_preserve_other_features_and_receipt() {
     assert_eq!(fs::read(&install2.server).unwrap(), drifted_srv);
 }
 
+#[test]
+fn incremental_web_override_reuses_static_assets_and_handles_combined_dynamic_zh() {
+    let tmp = TempDir::new("incremental-web");
+    let app_dir = tmp.path().join("app");
+    let data_dir = tmp.path().join("data");
+    create_fixture(&app_dir, false);
+
+    let install = Installation::from_root(&app_dir).unwrap();
+    patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions::default(),
+    )
+    .unwrap();
+
+    // First apply writes `bundle_zip_sha256` into meta.json and unpacks `asset.txt`.
+    let meta1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(install.override_meta_path()).unwrap()).unwrap();
+    let zip_sha = meta1["bundle_zip_sha256"]
+        .as_str()
+        .expect("bundle_zip_sha256 must be recorded")
+        .to_string();
+    assert_eq!(zip_sha.len(), 64);
+
+    // Put a sentinel inside `asset.txt` so we can verify incremental re-apply does NOT delete/re-extract it.
+    let asset_path = install.override_web_dir().join("asset.txt");
+    assert_eq!(fs::read_to_string(&asset_path).unwrap(), "keep-me");
+    fs::write(&asset_path, "sentinel-untouched").unwrap();
+
+    // Re-apply with updated dictionary on the same embedded ZIP -> incremental fast path!
+    patcher::apply(
+        &install,
+        &sample_dict("关掉"),
+        Some(&data_dir),
+        ApplyOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&asset_path).unwrap(),
+        "sentinel-untouched",
+        "unchanged static web assets should be reused without re-extracting"
+    );
+    assert!(
+        fs::read_to_string(install.override_web_dir().join("main.js"))
+            .unwrap()
+            .contains(r#""关掉""#)
+    );
+
+    // Simulate an official update replacing the embedded ZIP -> full clean re-extract overwrites sentinel.
+    let mut meta_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(install.override_meta_path()).unwrap()).unwrap();
+    meta_val["bundle_zip_sha256"] = json!("0".repeat(64));
+    fs::write(
+        install.override_meta_path(),
+        serde_json::to_string_pretty(&meta_val).unwrap(),
+    )
+    .unwrap();
+
+    patcher::apply(
+        &install,
+        &sample_dict("关闭"),
+        Some(&data_dir),
+        ApplyOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&asset_path).unwrap(),
+        "keep-me",
+        "ZIP hash change must trigger full re-extract"
+    );
+}
+
 fn find_unique(hay: &[u8], needle: &[u8]) -> usize {
     let hits: Vec<usize> = hay
         .windows(needle.len())

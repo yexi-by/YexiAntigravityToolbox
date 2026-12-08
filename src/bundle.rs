@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use memchr::memmem;
 use zip::ZipArchive;
 
 use crate::util::sha256_bytes;
@@ -29,36 +30,37 @@ impl EmbeddedWebBundle {
         if data.len() < 22 {
             bail!("服务程序体积异常，未找到内嵌前端资源包");
         }
-        let mut pos = data.len() - 22;
-        loop {
-            if data[pos..pos + 4] == EOCD_SIG {
-                let total_entries = u16::from_le_bytes(data[pos + 10..pos + 12].try_into()?);
-                let cd_size = u32::from_le_bytes(data[pos + 12..pos + 16].try_into()?) as usize;
-                let cd_offset = u32::from_le_bytes(data[pos + 16..pos + 20].try_into()?) as usize;
-                let comment_len = u16::from_le_bytes(data[pos + 20..pos + 22].try_into()?) as usize;
-                let end = pos + 22 + comment_len;
-                if total_entries > 0
-                    && cd_size > 0
-                    && cd_size <= MAX_CENTRAL_DIR_BYTES
-                    && end <= data.len()
-                    && pos >= cd_size
-                    && data[pos - cd_size..pos - cd_size + 4] == CD_SIG
-                    && let Some(zip_base) = (pos - cd_size).checked_sub(cd_offset)
-                {
-                    let slice = &data[zip_base..end];
-                    if is_web_ui_zip(slice) {
-                        return Ok(Self {
-                            zip_bytes: slice.to_vec(),
-                        });
-                    }
+        let search_limit = data.len() - 18;
+        for pos in memmem::rfind_iter(&data[..search_limit], &EOCD_SIG) {
+            if pos + 22 > data.len() {
+                continue;
+            }
+            let total_entries = u16::from_le_bytes(data[pos + 10..pos + 12].try_into()?);
+            let cd_size = u32::from_le_bytes(data[pos + 12..pos + 16].try_into()?) as usize;
+            let cd_offset = u32::from_le_bytes(data[pos + 16..pos + 20].try_into()?) as usize;
+            let comment_len = u16::from_le_bytes(data[pos + 20..pos + 22].try_into()?) as usize;
+            let end = pos + 22 + comment_len;
+            if total_entries > 0
+                && cd_size > 0
+                && cd_size <= MAX_CENTRAL_DIR_BYTES
+                && end <= data.len()
+                && pos >= cd_size
+                && data[pos - cd_size..pos - cd_size + 4] == CD_SIG
+                && let Some(zip_base) = (pos - cd_size).checked_sub(cd_offset)
+            {
+                let slice = &data[zip_base..end];
+                if is_web_ui_zip(slice) {
+                    return Ok(Self {
+                        zip_bytes: slice.to_vec(),
+                    });
                 }
             }
-            if pos == 0 {
-                break;
-            }
-            pos -= 1;
         }
         bail!("未在 language_server.exe 中找到包含 index.html 与 main.js 的内嵌前端资源包")
+    }
+
+    pub fn zip_sha256(&self) -> String {
+        sha256_bytes(&self.zip_bytes)
     }
 
     pub fn read_text(&self, name: &str) -> Result<String> {
@@ -97,6 +99,8 @@ impl EmbeddedWebBundle {
 
         let mut archive = ZipArchive::new(Cursor::new(&self.zip_bytes))?;
         let mut buf = Vec::new();
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        created_dirs.insert(out_dir.to_path_buf());
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let Some(enclosed) = entry.enclosed_name() else {
@@ -104,11 +108,16 @@ impl EmbeddedWebBundle {
             };
             let dest = out_dir.join(&enclosed);
             if entry.is_dir() {
-                fs::create_dir_all(&dest)?;
+                if created_dirs.insert(dest.clone()) {
+                    fs::create_dir_all(&dest)?;
+                }
                 continue;
             }
-            if let Some(parent) = dest.parent() {
+            if let Some(parent) = dest.parent()
+                && !created_dirs.contains(parent)
+            {
                 fs::create_dir_all(parent)?;
+                created_dirs.insert(parent.to_path_buf());
             }
             let key = entry.name()?.into_owned();
             if let Some(replaced) = overrides.get(&key) {
@@ -144,11 +153,14 @@ pub fn patch_index_html(html: &str, main_js_hash: &str, set_zh_lang: bool) -> St
     out
 }
 
+pub fn binary_supports_web_bundle_flag(data: &[u8]) -> bool {
+    memmem::find(data, b"web_bundle_path").is_some()
+}
+
 pub fn server_supports_web_bundle_flag(server_exe: &Path) -> Result<bool> {
     let data = fs::read(server_exe)
         .with_context(|| format!("无法读取服务程序：{}", server_exe.display()))?;
-    let needle = b"web_bundle_path";
-    Ok(data.windows(needle.len()).any(|w| w == needle))
+    Ok(binary_supports_web_bundle_flag(&data))
 }
 
 fn is_web_ui_zip(slice: &[u8]) -> bool {

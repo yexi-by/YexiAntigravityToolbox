@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
@@ -6,8 +6,8 @@ use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression,
     AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, BindingPattern,
     BindingProperty, CallExpression, Expression, Function, FunctionBody, MemberExpression,
-    NewExpression, ObjectExpression, ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement,
-    StringLiteral, SwitchStatement, TemplateLiteral, VariableDeclarator,
+    NewExpression, ObjectExpression, ObjectMethodKind, ObjectPropertyKind, Program, PropertyKey,
+    Statement, StringLiteral, SwitchStatement, TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
@@ -60,6 +60,25 @@ pub struct PatchStats {
     pub untranslated: usize,
 }
 
+/// Extract AST-verified UI display candidates from an already-parsed `Program`.
+pub fn extract_from_program(program: &Program<'_>, scope: Scope) -> Vec<Candidate> {
+    let react_ident = match scope {
+        Scope::Web => detect_react_ident(program),
+        Scope::Desktop => None,
+    };
+
+    let mut collector = Collector {
+        scope,
+        react_ident,
+        by_span: HashMap::new(),
+    };
+    collector.visit_program(program);
+
+    let mut list: Vec<Candidate> = collector.by_span.into_values().collect();
+    list.sort_by_key(|c| (c.start, c.end));
+    list
+}
+
 /// Extract AST-verified UI display candidates from a JS source file.
 pub fn extract(source: &str, scope: Scope, is_module: bool) -> Result<Vec<Candidate>> {
     let allocator = Allocator::default();
@@ -78,32 +97,23 @@ pub fn extract(source: &str, scope: Scope, is_module: bool) -> Result<Vec<Candid
         bail!("JS 解析失败：{first}");
     }
 
-    let react_ident = match scope {
-        Scope::Web => detect_react_ident(&parsed.program),
-        Scope::Desktop => None,
-    };
-
-    let mut collector = Collector {
-        scope,
-        react_ident,
-        by_span: HashMap::new(),
-    };
-    collector.visit_program(&parsed.program);
-
-    let mut list: Vec<Candidate> = collector.by_span.into_values().collect();
-    list.sort_by_key(|c| (c.start, c.end));
-    Ok(list)
+    Ok(extract_from_program(&parsed.program, scope))
 }
 
-/// Patch JS source using verified dictionary entries and immediately re-parse
-/// the output with `oxc_parser` to guarantee zero syntax errors.
-pub fn patch(
+/// Span replacement `(start, end, replacement_text)` in original source bytes.
+pub type TextEdit = (usize, usize, String);
+
+/// Collect deduplicated, non-overlapping UI translation edits from an already-parsed `Program`,
+/// optionally recording matched `exact` and `templates` keys for coverage verification.
+pub fn collect_edits_from_program(
+    program: &Program<'_>,
     source: &str,
     scope: Scope,
-    is_module: bool,
     dict: &Dictionary,
-) -> Result<(String, PatchStats)> {
-    let candidates = extract(source, scope, is_module)?;
+    mut used_exact: Option<&mut BTreeSet<String>>,
+    mut used_templates: Option<&mut BTreeSet<String>>,
+) -> Result<(Vec<TextEdit>, PatchStats)> {
+    let candidates = extract_from_program(program, scope);
     let mut stats = PatchStats {
         candidates: candidates.len(),
         ..Default::default()
@@ -115,6 +125,11 @@ pub fn patch(
     for cand in &candidates {
         match cand.shape {
             CandidateShape::String => {
+                if let Some(ref mut used) = used_exact
+                    && dict.exact.contains_key(&cand.text)
+                {
+                    used.insert(cand.text.clone());
+                }
                 if let Some(tr) = dict.lookup_exact(&cand.text, scope_str, cand.kind) {
                     if tr != cand.text {
                         let repl = if cand.insert_label_prop {
@@ -139,6 +154,11 @@ pub fn patch(
                 }
             }
             CandidateShape::Template => {
+                if let Some(ref mut used) = used_templates
+                    && dict.templates.contains_key(&cand.text)
+                {
+                    used.insert(cand.text.clone());
+                }
                 if let Some(tr) = dict.lookup_template(&cand.text, scope_str, cand.kind) {
                     if tr != cand.text {
                         let rendered = render_js_template(source, tr, &cand.expr_spans)?;
@@ -156,23 +176,63 @@ pub fn patch(
         }
     }
 
-    if edits.is_empty() {
-        return Ok((source.to_string(), stats));
-    }
+    let top = filter_non_overlapping_edits(&mut edits)?;
+    Ok((top, stats))
+}
 
-    // Remove nested edits (outer template expression could theoretically contain an inner string edit).
-    // Keep outer if ranges overlap; wait: if a template is translated, its `${expr}` is copied verbatim,
-    // so apply inner edits INSIDE expressions cleanly by dropping any edit enclosed by another edit
-    // — actually better: sort by start asc, end desc, and handle nested non-conflicting templates cleanly!
-    let patched = apply_edits_recursive(source, &mut edits)?;
+/// Patch JS source using verified dictionary entries and immediately re-parse
+/// the output with `oxc_parser` to guarantee zero syntax errors.
+pub fn patch(
+    source: &str,
+    scope: Scope,
+    is_module: bool,
+    dict: &Dictionary,
+) -> Result<(String, PatchStats)> {
+    patch_with_usage(source, scope, is_module, dict, None, None)
+}
 
-    // Mandatory syntax verification on the patched file.
-    let verify_alloc = Allocator::default();
+/// Like [`patch`], additionally recording matched `exact` and `templates` keys in a single parse.
+pub fn patch_with_usage(
+    source: &str,
+    scope: Scope,
+    is_module: bool,
+    dict: &Dictionary,
+    used_exact: Option<&mut BTreeSet<String>>,
+    used_templates: Option<&mut BTreeSet<String>>,
+) -> Result<(String, PatchStats)> {
+    let allocator = Allocator::default();
     let source_type = if is_module {
         SourceType::mjs()
     } else {
         SourceType::cjs()
     };
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        let first = parsed
+            .diagnostics
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "fatal parser error".into());
+        bail!("JS 解析失败：{first}");
+    }
+
+    let (edits, stats) = collect_edits_from_program(
+        &parsed.program,
+        source,
+        scope,
+        dict,
+        used_exact,
+        used_templates,
+    )?;
+
+    if edits.is_empty() {
+        return Ok((source.to_string(), stats));
+    }
+
+    let patched = apply_sorted_edits(source, &edits);
+
+    // Mandatory syntax verification on the patched file.
+    let verify_alloc = Allocator::default();
     let check = Parser::new(&verify_alloc, &patched, source_type).parse();
     if check.fatal_error || !check.diagnostics.is_empty() {
         let first = check
@@ -186,12 +246,14 @@ pub fn patch(
     Ok((patched, stats))
 }
 
-fn apply_edits_recursive(source: &str, edits: &mut [(usize, usize, String)]) -> Result<String> {
+fn filter_non_overlapping_edits(
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Result<Vec<(usize, usize, String)>> {
     // Filter out any edit strictly contained inside an already-translated outer span (e.g. a translated
     // template literal whose `${cond ? "a" : "b"}` expression also matched). Partial overlaps are an error.
     edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut top: Vec<&(usize, usize, String)> = Vec::with_capacity(edits.len());
-    for e in edits.iter() {
+    let mut top: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
+    for e in edits.drain(..) {
         if let Some(prev) = top.last() {
             if e.1 <= prev.1 && !(e.0 == e.1 && e.0 == prev.1) {
                 continue;
@@ -208,7 +270,10 @@ fn apply_edits_recursive(source: &str, edits: &mut [(usize, usize, String)]) -> 
         }
         top.push(e);
     }
+    Ok(top)
+}
 
+fn apply_sorted_edits(source: &str, top: &[(usize, usize, String)]) -> String {
     let mut out = String::with_capacity(source.len() + top.len() * 8);
     let mut cursor = 0usize;
     for (start, end, replacement) in top {
@@ -217,7 +282,7 @@ fn apply_edits_recursive(source: &str, edits: &mut [(usize, usize, String)]) -> 
         cursor = *end;
     }
     out.push_str(&source[cursor..]);
-    Ok(out)
+    out
 }
 
 pub fn encode_js_string(s: &str) -> String {

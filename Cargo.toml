@@ -1,6 +1,6 @@
 [package]
 name = "yexi-antigravity-toolbox"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
 description = "yexi 个人反重力工具箱 — Antigravity App Windows x64 离线静态汉化、无损粘贴与验证码规则放开工具"
@@ -14,6 +14,7 @@ anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = "1.1"
 indexmap = { version = "2.14", features = ["serde"] }
+memchr = "2.8"
 oxc_allocator = "0.161"
 oxc_ast = "0.161"
 oxc_ast_visit = "0.161"
@@ -41,7 +42,7 @@ flate2 = "1.1"
 opt-level = 3
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"

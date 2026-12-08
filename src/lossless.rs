@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Argument, CallExpression, Expression};
+use oxc_ast::ast::{Argument, CallExpression, Expression, Program};
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
 use oxc_parser::Parser;
@@ -270,34 +270,32 @@ pub fn inspect_main_js(source: &str) -> Result<LosslessUiStats> {
     Ok(stats)
 }
 
-/// Rewrite frontend `1048576 / 1024` image compression calls inside `main.js` via `oxc_parser` AST
-/// so PNG/JPEG/WebP/GIF pass through raw bytes losslessly (keeping SVG -> PNG and 320px thumbnails intact).
-/// Immediately re-parses patched code to guarantee zero syntax errors.
-pub fn patch_main_js(source: &str) -> Result<(String, LosslessUiStats)> {
+pub struct LosslessEditPlan {
+    pub edits: Vec<(usize, usize, String)>,
+    pub marker: Option<String>,
+    pub stats: LosslessUiStats,
+}
+
+/// Collect non-overlapping lossless-paste replacements and trailing marker from an already-parsed
+/// `Program` so `patcher` can merge `js_ui` + `dynamic_zh` + `lossless` in a single AST parse.
+pub fn collect_edits_from_program(
+    program: &Program<'_>,
+    source: &str,
+) -> Result<LosslessEditPlan> {
     if source.contains(UI_MARKER) || source.contains(LEGACY_UI_MARKER) {
-        return Ok((
-            source.to_string(),
-            LosslessUiStats {
+        return Ok(LosslessEditPlan {
+            edits: Vec::new(),
+            marker: None,
+            stats: LosslessUiStats {
                 file_sites: 0,
                 data_url_sites: 0,
                 already_patched: true,
             },
-        ));
-    }
-
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
-    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
-        let first = parsed
-            .diagnostics
-            .first()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "fatal parser error".into());
-        bail!("解析 main.js 失败：{first}");
+        });
     }
 
     let mut finder = SiteFinder { sites: Vec::new() };
-    finder.visit_program(&parsed.program);
+    finder.visit_program(program);
     if finder.sites.is_empty() {
         bail!("未在 main.js 中匹配到 1048576 / 1024 图片压缩调用点，可能官方版本逻辑已变化");
     }
@@ -333,6 +331,52 @@ pub fn patch_main_js(source: &str) -> Result<(String, LosslessUiStats)> {
         edits.push((site.call_start, site.call_end, replacement));
     }
 
+    let marker = format!(
+        "\n;(globalThis.{UI_MARKER}={{version:\"{}\",mode:\"web-bundle-override\",fileSites:{},dataUrlSites:{}}});\n",
+        env!("CARGO_PKG_VERSION"),
+        stats.file_sites,
+        stats.data_url_sites
+    );
+
+    Ok(LosslessEditPlan {
+        edits,
+        marker: Some(marker),
+        stats,
+    })
+}
+
+/// Rewrite frontend `1048576 / 1024` image compression calls inside `main.js` via `oxc_parser` AST
+/// so PNG/JPEG/WebP/GIF pass through raw bytes losslessly (keeping SVG -> PNG and 320px thumbnails intact).
+/// Immediately re-parses patched code to guarantee zero syntax errors.
+pub fn patch_main_js(source: &str) -> Result<(String, LosslessUiStats)> {
+    if source.contains(UI_MARKER) || source.contains(LEGACY_UI_MARKER) {
+        return Ok((
+            source.to_string(),
+            LosslessUiStats {
+                file_sites: 0,
+                data_url_sites: 0,
+                already_patched: true,
+            },
+        ));
+    }
+
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        let first = parsed
+            .diagnostics
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "fatal parser error".into());
+        bail!("解析 main.js 失败：{first}");
+    }
+
+    let LosslessEditPlan {
+        edits,
+        marker,
+        stats,
+    } = collect_edits_from_program(&parsed.program, source)?;
+
     let mut out = String::with_capacity(source.len() + edits.len() * 360 + 160);
     let mut cursor = 0usize;
     for (start, end, repl) in edits {
@@ -341,12 +385,9 @@ pub fn patch_main_js(source: &str) -> Result<(String, LosslessUiStats)> {
         cursor = end;
     }
     out.push_str(&source[cursor..]);
-    out.push_str(&format!(
-        "\n;(globalThis.{UI_MARKER}={{version:\"{}\",mode:\"web-bundle-override\",fileSites:{},dataUrlSites:{}}});\n",
-        env!("CARGO_PKG_VERSION"),
-        stats.file_sites,
-        stats.data_url_sites
-    ));
+    if let Some(m) = marker {
+        out.push_str(&m);
+    }
 
     let verify_alloc = Allocator::default();
     let check = Parser::new(&verify_alloc, &out, SourceType::cjs()).parse();
@@ -448,25 +489,10 @@ fn is_numeric_arg(arg: &Argument<'_>, expected: f64) -> bool {
 }
 
 fn find_all_occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
-    let mut hits = Vec::new();
     if needle.is_empty() || needle.len() > haystack.len() {
-        return hits;
+        return Vec::new();
     }
-    let first = needle[0];
-    let last = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= last {
-        if let Some(rel) = haystack[i..=last].iter().position(|&b| b == first) {
-            let idx = i + rel;
-            if &haystack[idx..idx + needle.len()] == needle {
-                hits.push(idx);
-            }
-            i = idx + 1;
-        } else {
-            break;
-        }
-    }
-    hits
+    memchr::memmem::find_iter(haystack, needle).collect()
 }
 
 #[cfg(test)]

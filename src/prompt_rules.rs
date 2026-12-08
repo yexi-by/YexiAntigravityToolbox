@@ -9,9 +9,15 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use memchr::memmem;
 use serde::{Deserialize, Serialize};
 
 use crate::lossless::write_range_in_place;
+
+/// Chunk size (2 MiB) for cache-friendly single-DRAM-pass multi-pattern scanning across
+/// `language_server.exe` (~200+ MiB). Every pattern's `memmem::Finder` runs over the same hot
+/// 2 MiB slice before advancing, cutting DRAM traffic by 12x compared to sequential whole-file scans.
+const SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 fn default_max_hits() -> usize {
     1
@@ -119,6 +125,24 @@ impl LocatedState {
     }
 }
 
+/// Reusable result of scanning a binary once for every rule in a [`RuleSet`].
+/// Allows callers such as `patcher::apply` to inspect, validate, and apply/restore without
+/// re-scanning the ~200+ MiB binary.
+#[derive(Debug, Clone)]
+pub struct ScannedRules<'a> {
+    entries: Vec<(&'a RulePatch, LocatedState)>,
+    pub stats: RuleStats,
+}
+
+impl<'a> ScannedRules<'a> {
+    pub fn rows(&self) -> Vec<(&'a RulePatch, RuleState)> {
+        self.entries
+            .iter()
+            .map(|(r, st)| (*r, st.as_rule_state()))
+            .collect()
+    }
+}
+
 fn escape_go_template(text: &str) -> String {
     text.replace('"', "\\\"")
 }
@@ -178,23 +202,11 @@ fn find_all(data: &[u8], needle: &[u8]) -> Vec<usize> {
     if needle.is_empty() || needle.len() > data.len() {
         return Vec::new();
     }
-    let mut hits = Vec::new();
-    let mut start = 0usize;
-    while let Some(pos) = data[start..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-    {
-        let at = start + pos;
-        hits.push(at);
-        start = at + 1;
-    }
-    hits
+    memmem::find_iter(data, needle).collect()
 }
 
-fn locate_rule(data: &[u8], rule: &RulePatch) -> LocatedState {
-    let stock = find_all(data, rule.find.as_bytes());
-    let allowed = find_all(data, rule.replace.as_bytes());
-    let limit = rule.max_hits.max(1);
+fn classify_hits(stock: Vec<usize>, allowed: Vec<usize>, max_hits: usize) -> LocatedState {
+    let limit = max_hits.max(1);
     match (stock.len(), allowed.len()) {
         (0, 0) => LocatedState::Missing,
         (s, 0) if s <= limit => LocatedState::Stock(stock),
@@ -203,44 +215,103 @@ fn locate_rule(data: &[u8], rule: &RulePatch) -> LocatedState {
     }
 }
 
+fn locate_rule(data: &[u8], rule: &RulePatch) -> LocatedState {
+    let stock = find_all(data, rule.find.as_bytes());
+    let allowed = find_all(data, rule.replace.as_bytes());
+    classify_hits(stock, allowed, rule.max_hits)
+}
+
 pub fn rule_state(data: &[u8], rule: &RulePatch) -> RuleState {
     locate_rule(data, rule).as_rule_state()
+}
+
+/// Scan `data` once in cache-sized overlapping chunks for all `find` and `replace` needles in
+/// `rules`, returning exact match offsets and aggregate stats.
+pub fn scan<'a>(data: &[u8], rules: &'a RuleSet) -> ScannedRules<'a> {
+    scan_with_chunk_size(data, rules, SCAN_CHUNK_BYTES)
+}
+
+fn scan_with_chunk_size<'a>(data: &[u8], rules: &'a RuleSet, chunk_size: usize) -> ScannedRules<'a> {
+    let n = rules.rules.len();
+    let mut stock_hits: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut allowed_hits: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    let mut max_needle = 0usize;
+    let finders: Vec<(memmem::Finder<'_>, memmem::Finder<'_>)> = rules
+        .rules
+        .iter()
+        .map(|r| {
+            max_needle = max_needle.max(r.find.len()).max(r.replace.len());
+            (
+                memmem::Finder::new(r.find.as_bytes()),
+                memmem::Finder::new(r.replace.as_bytes()),
+            )
+        })
+        .collect();
+
+    if !data.is_empty() && max_needle > 0 && chunk_size > 0 {
+        let overlap = max_needle.saturating_sub(1);
+        let mut start = 0usize;
+        while start < data.len() {
+            let step_end = (start + chunk_size).min(data.len());
+            let slice_end = (step_end + overlap).min(data.len());
+            let slice = &data[start..slice_end];
+            let accept_limit = step_end - start;
+
+            for (i, (f_stock, f_allowed)) in finders.iter().enumerate() {
+                for rel in f_stock.find_iter(slice) {
+                    if rel < accept_limit {
+                        stock_hits[i].push(start + rel);
+                    }
+                }
+                for rel in f_allowed.find_iter(slice) {
+                    if rel < accept_limit {
+                        allowed_hits[i].push(start + rel);
+                    }
+                }
+            }
+            start = step_end;
+        }
+    }
+
+    let mut stats = RuleStats::default();
+    let mut entries = Vec::with_capacity(n);
+    for (rule, (s_hits, a_hits)) in rules
+        .rules
+        .iter()
+        .zip(stock_hits.into_iter().zip(allowed_hits))
+    {
+        let loc = classify_hits(s_hits, a_hits, rule.max_hits);
+        match loc.as_rule_state() {
+            RuleState::Stock => stats.stock += 1,
+            RuleState::Allowed => stats.allowed += 1,
+            RuleState::Missing => stats.missing += 1,
+            RuleState::Ambiguous(_) => stats.ambiguous += 1,
+        }
+        entries.push((rule, loc));
+    }
+
+    ScannedRules { entries, stats }
 }
 
 pub fn inspect<'a>(
     data: &[u8],
     rules: &'a RuleSet,
 ) -> (Vec<(&'a RulePatch, RuleState)>, RuleStats) {
-    let mut stats = RuleStats::default();
-    let rows: Vec<(&RulePatch, RuleState)> = rules
-        .rules
-        .iter()
-        .map(|r| {
-            let st = rule_state(data, r);
-            match st {
-                RuleState::Stock => stats.stock += 1,
-                RuleState::Allowed => stats.allowed += 1,
-                RuleState::Missing => stats.missing += 1,
-                RuleState::Ambiguous(_) => stats.ambiguous += 1,
-            }
-            (r, st)
-        })
-        .collect();
-    (rows, stats)
+    let scanned = scan(data, rules);
+    let stats = scanned.stats;
+    (scanned.rows(), stats)
 }
 
-/// Equal-length rewrite of every stock copy. Copies already in the allowed state are left
-/// untouched; copies not found are skipped and reported in `AllowOutcome::skipped`.
-/// Returns `Err` on any ambiguous match (before writing) or I/O error (rolling back any earlier
-/// writes in this call).
-pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOutcome> {
-    let mut plan: Vec<(&RulePatch, Vec<usize>)> = Vec::new();
+/// Equal-length rewrite using a precomputed [`ScannedRules`] result (zero extra binary scan).
+pub fn allow_scanned(server: &Path, scanned: &ScannedRules<'_>) -> Result<AllowOutcome> {
+    let mut plan: Vec<(&RulePatch, &[usize])> = Vec::new();
     let mut outcome = AllowOutcome::default();
 
-    for rule in &rules.rules {
-        match locate_rule(data, rule) {
+    for (rule, loc) in &scanned.entries {
+        match loc {
             LocatedState::Stock(offs) => {
-                plan.push((rule, offs));
+                plan.push((rule, offs.as_slice()));
                 outcome.active.push(rule.id.clone());
                 outcome.active_labels.push(rule.label.clone());
             }
@@ -258,7 +329,7 @@ pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOut
     }
 
     for (rule, offs) in plan {
-        for off in offs {
+        for &off in offs {
             let written = rule.replace.as_bytes().to_vec();
             let previous = rule.find.as_bytes().to_vec();
             if let Err(err) = write_range_in_place(server, off, &written) {
@@ -276,14 +347,21 @@ pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOut
     Ok(outcome)
 }
 
-/// Equal-length restore of every allowed copy back to the stock text.
-/// Returns the exact mutations written to disk (empty when already stock).
-/// Fails on any ambiguous match before writing, and rolls back earlier writes on I/O error.
-pub fn restore_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<Vec<RuleMutation>> {
-    let mut plan: Vec<(&RulePatch, Vec<usize>)> = Vec::new();
-    for rule in &rules.rules {
-        match locate_rule(data, rule) {
-            LocatedState::Allowed(offs) => plan.push((rule, offs)),
+/// Equal-length rewrite of every stock copy. Copies already in the allowed state are left
+/// untouched; copies not found are skipped and reported in `AllowOutcome::skipped`.
+/// Returns `Err` on any ambiguous match (before writing) or I/O error (rolling back any earlier
+/// writes in this call).
+pub fn allow_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<AllowOutcome> {
+    let scanned = scan(data, rules);
+    allow_scanned(server, &scanned)
+}
+
+/// Equal-length restore using a precomputed [`ScannedRules`] result (zero extra binary scan).
+pub fn restore_scanned(server: &Path, scanned: &ScannedRules<'_>) -> Result<Vec<RuleMutation>> {
+    let mut plan: Vec<(&RulePatch, &[usize])> = Vec::new();
+    for (rule, loc) in &scanned.entries {
+        match loc {
+            LocatedState::Allowed(offs) => plan.push((rule, offs.as_slice())),
             LocatedState::Stock(_) | LocatedState::Missing => {}
             LocatedState::Ambiguous(n) => bail!(
                 "规则副本「{}」（{}）在 language_server.exe 中命中 {n} 处，已中止还原以避免误改",
@@ -295,7 +373,7 @@ pub fn restore_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<Vec<Ru
 
     let mut mutations = Vec::new();
     for (rule, offs) in plan {
-        for off in offs {
+        for &off in offs {
             let written = rule.find.as_bytes().to_vec();
             let previous = rule.replace.as_bytes().to_vec();
             if let Err(err) = write_range_in_place(server, off, &written) {
@@ -311,6 +389,14 @@ pub fn restore_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<Vec<Ru
         }
     }
     Ok(mutations)
+}
+
+/// Equal-length restore of every allowed copy back to the stock text.
+/// Returns the exact mutations written to disk (empty when already stock).
+/// Fails on any ambiguous match before writing, and rolls back earlier writes on I/O error.
+pub fn restore_all(server: &Path, data: &[u8], rules: &RuleSet) -> Result<Vec<RuleMutation>> {
+    let scanned = scan(data, rules);
+    restore_scanned(server, &scanned)
 }
 
 /// Revert a set of in-place mutations in reverse order back to their exact prior bytes.
@@ -479,5 +565,34 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bin);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn chunked_scan_finds_needles_crossing_chunk_boundaries_without_duplicates() {
+        let rs = load_rules().unwrap();
+        let mut bin = vec![b'X'; 500];
+        let mut expected_offsets = Vec::new();
+        for (i, rule) in rs.rules.iter().enumerate() {
+            expected_offsets.push(bin.len());
+            if i % 2 == 0 {
+                bin.extend_from_slice(rule.find.as_bytes());
+            } else {
+                bin.extend_from_slice(rule.replace.as_bytes());
+            }
+            bin.extend_from_slice(&[b'Y'; 137]);
+        }
+        // Use a tiny chunk size (64 bytes, smaller than every needle!) to stress boundary overlaps.
+        let scanned = scan_with_chunk_size(&bin, &rs, 64);
+        assert_eq!(scanned.stats.stock, 3);
+        assert_eq!(scanned.stats.allowed, 3);
+        assert_eq!(scanned.stats.missing, 0);
+        assert_eq!(scanned.stats.ambiguous, 0);
+        for (i, (_, loc)) in scanned.entries.iter().enumerate() {
+            let offs = match loc {
+                LocatedState::Stock(v) | LocatedState::Allowed(v) => v,
+                other => panic!("unexpected state at {i}: {other:?}"),
+            };
+            assert_eq!(offs, &vec![expected_offsets[i]], "rule {i}");
+        }
     }
 }

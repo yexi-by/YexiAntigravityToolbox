@@ -1,12 +1,16 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use memchr::memmem;
 
 const FUSE_SENTINEL: &[u8] = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
 /// Index of `EnableEmbeddedAsarIntegrityValidation` in Electron FuseV1Options.
 const FUSE_ASAR_INTEGRITY_INDEX: usize = 4;
 const ASAR_RECORD_PREFIX: &[u8] = br#"{"file":"resources\\app.asar","alg":"SHA256","value":""#;
+const FUSE_STREAM_CHUNK: usize = 2 * 1024 * 1024;
+const FUSE_TAIL_OVERLAP: usize = FUSE_SENTINEL.len() + 2 + FUSE_ASAR_INTEGRITY_INDEX + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityInfo {
@@ -19,6 +23,54 @@ pub fn inspect_executable(exe_path: &Path) -> Result<IntegrityInfo> {
     let bytes =
         fs::read(exe_path).with_context(|| format!("无法读取可执行文件：{}", exe_path.display()))?;
     Ok(inspect_bytes(&bytes))
+}
+
+/// Fast streaming check for Electron's `EnableEmbeddedAsarIntegrityValidation` fuse.
+/// Streams `exe_path` in 2 MiB chunks with SIMD `memmem` and returns immediately on first match,
+/// avoiding allocating the entire ~235 MiB executable or scanning a second time for ASAR hashes.
+pub fn is_fuse_enforced(exe_path: &Path) -> Result<bool> {
+    is_fuse_enforced_with_chunk(exe_path, FUSE_STREAM_CHUNK)
+}
+
+fn is_fuse_enforced_with_chunk(exe_path: &Path, chunk_size: usize) -> Result<bool> {
+    let mut file = File::open(exe_path)
+        .with_context(|| format!("无法读取可执行文件：{}", exe_path.display()))?;
+    let finder = memmem::Finder::new(FUSE_SENTINEL);
+    let step = chunk_size.max(FUSE_TAIL_OVERLAP * 2);
+    let mut buf = vec![0u8; step + FUSE_TAIL_OVERLAP];
+    let mut carry = 0usize;
+
+    loop {
+        let mut filled = carry;
+        while filled < buf.len() {
+            let n = file.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == carry {
+            return Ok(false);
+        }
+        let window = &buf[..filled];
+        if let Some(pos) = finder.find(window) {
+            let ver_pos = pos + FUSE_SENTINEL.len();
+            if ver_pos + 2 + FUSE_ASAR_INTEGRITY_INDEX < window.len() {
+                let version = window[ver_pos];
+                let len = window[ver_pos + 1] as usize;
+                if version == 1 && len > FUSE_ASAR_INTEGRITY_INDEX {
+                    return Ok(window[ver_pos + 2 + FUSE_ASAR_INTEGRITY_INDEX] == b'1');
+                }
+                return Ok(false);
+            }
+        }
+        if filled < buf.len() {
+            return Ok(false);
+        }
+        let keep = FUSE_TAIL_OVERLAP.min(filled);
+        buf.copy_within(filled - keep..filled, 0);
+        carry = keep;
+    }
 }
 
 pub fn inspect_bytes(bytes: &[u8]) -> IntegrityInfo {
@@ -108,21 +160,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    let first = needle[0];
-    let mut i = 0;
-    let last = haystack.len() - needle.len();
-    while i <= last {
-        if let Some(rel) = haystack[i..=last].iter().position(|&b| b == first) {
-            let idx = i + rel;
-            if &haystack[idx..idx + needle.len()] == needle {
-                return Some(idx);
-            }
-            i = idx + 1;
-        } else {
-            break;
-        }
-    }
-    None
+    memmem::find(haystack, needle)
 }
 
 fn validate_sha256_hex(s: &str) -> Result<()> {
@@ -158,5 +196,16 @@ mod tests {
         let fuse_idx = 4 + FUSE_SENTINEL.len() + 2 + 4;
         fake[fuse_idx] = b'1';
         assert!(inspect_bytes(&fake).fuse_enforced);
+
+        // Verify streaming fuse check across chunk boundaries
+        let tmp = std::env::temp_dir().join(format!("yexi-fuse-stream-{}.bin", std::process::id()));
+        let mut padded = vec![0u8; 90];
+        padded.extend_from_slice(&fake);
+        fs::write(&tmp, &padded).unwrap();
+        assert!(is_fuse_enforced_with_chunk(&tmp, 96).unwrap());
+        padded[90 + fuse_idx] = b'0';
+        fs::write(&tmp, &padded).unwrap();
+        assert!(!is_fuse_enforced_with_chunk(&tmp, 96).unwrap());
+        let _ = fs::remove_file(&tmp);
     }
 }

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Expression, FunctionBody, ObjectExpression, ObjectProperty, ObjectPropertyKind, PropertyKey,
+    Expression, FunctionBody, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program,
+    PropertyKey,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
@@ -24,6 +25,102 @@ impl DynamicZhStats {
     pub fn total_sites(self) -> usize {
         self.rpc_sites + self.p4k_sites
     }
+}
+
+/// Zero-width insertion emitted by [`collect_edits_from_program`] so wrapper prefixes/suffixes
+/// compose cleanly with inner `js_ui` string replacements on a single AST parse.
+#[derive(Debug, Clone)]
+pub struct DynamicInsertion {
+    pub offset: usize,
+    /// Ordering priority at identical offsets: `0` = prelude, `1` = wrapper close, `2` = wrapper open.
+    pub order: u8,
+    pub text: String,
+}
+
+/// Collect runtime prelude and wrapper prefix/suffix insertions from an already-parsed `Program`.
+pub fn collect_edits_from_program(
+    program: &Program<'_>,
+    source: &str,
+    dynamic_map: &BTreeMap<String, String>,
+) -> Result<(Vec<DynamicInsertion>, DynamicZhStats)> {
+    if source.contains(DYNAMIC_MARKER) {
+        return Ok((
+            Vec::new(),
+            DynamicZhStats {
+                entries: dynamic_map.len(),
+                already_patched: true,
+                ..Default::default()
+            },
+        ));
+    }
+
+    let mut finder = HookFinder {
+        sites: Vec::new(),
+        in_p4k_fn: false,
+    };
+    finder.visit_program(program);
+
+    if finder.sites.is_empty() {
+        return Ok((
+            Vec::new(),
+            DynamicZhStats {
+                entries: dynamic_map.len(),
+                ..Default::default()
+            },
+        ));
+    }
+
+    finder.sites.sort_by_key(|s| (s.start, s.end));
+    let mut insertions = Vec::with_capacity(1 + finder.sites.len() * 2);
+    let mut stats = DynamicZhStats {
+        entries: dynamic_map.len(),
+        ..Default::default()
+    };
+
+    let prelude = build_runtime_prelude(dynamic_map)?;
+    insertions.push(DynamicInsertion {
+        offset: directive_prologue_end(source),
+        order: 0,
+        text: prelude,
+    });
+
+    let mut prev_end = 0usize;
+    let mut has_prev = false;
+    for site in &finder.sites {
+        if has_prev && site.start < prev_end {
+            continue;
+        }
+        let (open, close) = match site.mode {
+            HookMode::AsyncRpc(kind) => {
+                stats.rpc_sites += 1;
+                (
+                    "globalThis.__YEXI_ZH_WRAP__((".to_string(),
+                    format!("),\"{kind}\")"),
+                )
+            }
+            HookMode::SyncValue(kind) => {
+                stats.p4k_sites += 1;
+                (
+                    format!("globalThis.{DYNAMIC_MARKER}(("),
+                    format!("),\"{kind}\")"),
+                )
+            }
+        };
+        insertions.push(DynamicInsertion {
+            offset: site.start,
+            order: 2,
+            text: open,
+        });
+        insertions.push(DynamicInsertion {
+            offset: site.end,
+            order: 1,
+            text: close,
+        });
+        prev_end = site.end;
+        has_prev = true;
+    }
+
+    Ok((insertions, stats))
 }
 
 /// Attach AST-anchored runtime display localizers onto known RPC client adapters
@@ -59,71 +156,19 @@ pub fn patch_main_js(
         bail!("解析 main.js 失败（dynamic_zh）：{first}");
     }
 
-    let mut finder = HookFinder {
-        sites: Vec::new(),
-        in_p4k_fn: false,
-    };
-    finder.visit_program(&parsed.program);
-
-    if finder.sites.is_empty() {
-        return Ok((
-            source.to_string(),
-            DynamicZhStats {
-                entries: dynamic_map.len(),
-                ..Default::default()
-            },
-        ));
+    let (mut insertions, stats) = collect_edits_from_program(&parsed.program, source, dynamic_map)?;
+    if insertions.is_empty() {
+        return Ok((source.to_string(), stats));
     }
 
-    finder.sites.sort_by_key(|s| (s.start, s.end));
-    let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(finder.sites.len());
-    let mut stats = DynamicZhStats {
-        entries: dynamic_map.len(),
-        ..Default::default()
-    };
-
-    for site in &finder.sites {
-        if let Some(prev) = edits.last()
-            && site.start < prev.1
-        {
-            continue;
-        }
-        let orig = &source[site.start..site.end];
-        let repl = match site.mode {
-            HookMode::AsyncRpc(kind) => {
-                stats.rpc_sites += 1;
-                format!("globalThis.__YEXI_ZH_WRAP__(({orig}),\"{kind}\")")
-            }
-            HookMode::SyncValue(kind) => {
-                stats.p4k_sites += 1;
-                format!("globalThis.{DYNAMIC_MARKER}(({orig}),\"{kind}\")")
-            }
-        };
-        edits.push((site.start, site.end, repl));
-    }
-
-    let prelude = build_runtime_prelude(dynamic_map)?;
-    let insert_at = directive_prologue_end(source);
-
-    let mut out = String::with_capacity(source.len() + prelude.len() + edits.len() * 48);
+    insertions.sort_by_key(|ins| (ins.offset, ins.order));
+    let extra: usize = insertions.iter().map(|i| i.text.len()).sum();
+    let mut out = String::with_capacity(source.len() + extra);
     let mut cursor = 0usize;
-    let mut inserted = false;
-
-    for (start, end, repl) in edits {
-        if !inserted && insert_at <= start {
-            out.push_str(&source[cursor..insert_at]);
-            out.push_str(&prelude);
-            cursor = insert_at;
-            inserted = true;
-        }
-        out.push_str(&source[cursor..start]);
-        out.push_str(&repl);
-        cursor = end;
-    }
-    if !inserted {
-        out.push_str(&source[cursor..insert_at]);
-        out.push_str(&prelude);
-        cursor = insert_at;
+    for ins in insertions {
+        out.push_str(&source[cursor..ins.offset]);
+        out.push_str(&ins.text);
+        cursor = ins.offset;
     }
     out.push_str(&source[cursor..]);
 

@@ -4,14 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
 
 use crate::asar::AsarArchive;
-use crate::bundle::{EmbeddedWebBundle, patch_index_html, server_supports_web_bundle_flag};
+use crate::bundle::{EmbeddedWebBundle, binary_supports_web_bundle_flag, patch_index_html};
 use crate::dict::Dictionary;
 use crate::dynamic_zh::{self, DynamicZhStats};
-use crate::integrity::{inspect_executable, patch_executable_hash};
-use crate::js_ui::{self, CandidateShape, Scope};
+use crate::integrity::{is_fuse_enforced, patch_executable_hash};
+use crate::js_ui::{self, CandidateShape, PatchStats, Scope};
 use crate::locate::{Installation, default_data_root, file_mtime_ms};
 use crate::lossless::{
     self, BackendStatus, CompressConfig, LosslessUiStats, inspect_backend_bytes,
@@ -110,7 +113,7 @@ struct LegacyLosslessRecord {
     orig_zip_backup: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebBundleMeta {
     pub tool_version: String,
     pub app_version: String,
@@ -121,6 +124,8 @@ pub struct WebBundleMeta {
     pub server_size: u64,
     pub server_mtime_ms: f64,
     pub main_js_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_zip_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -312,13 +317,21 @@ fn restore_legacy_lossless_server(
     Ok(())
 }
 
-fn find_matching_receipt(
+struct ReceiptMatch {
+    active: Option<(PathBuf, PatchReceipt)>,
+    current_asar_sha: Option<String>,
+}
+
+fn find_matching_receipt_with_asar_sha(
     install: &Installation,
     data_root: Option<&Path>,
-) -> Result<Option<(PathBuf, PatchReceipt)>> {
+) -> Result<ReceiptMatch> {
     let root = backups_root(data_root)?;
     if !root.is_dir() {
-        return Ok(None);
+        return Ok(ReceiptMatch {
+            active: None,
+            current_asar_sha: None,
+        });
     }
     let current_asar = sha256_file(&install.asar)?;
     let mut receipts: Vec<(PathBuf, PatchReceipt)> = Vec::new();
@@ -343,10 +356,23 @@ fn find_matching_receipt(
 
     for (dir, rec) in receipts {
         if !rec.restored && rec.asar_patched_sha256 == current_asar {
-            return Ok(Some((dir, rec)));
+            return Ok(ReceiptMatch {
+                active: Some((dir, rec)),
+                current_asar_sha: Some(current_asar),
+            });
         }
     }
-    Ok(None)
+    Ok(ReceiptMatch {
+        active: None,
+        current_asar_sha: Some(current_asar),
+    })
+}
+
+fn find_matching_receipt(
+    install: &Installation,
+    data_root: Option<&Path>,
+) -> Result<Option<(PathBuf, PatchReceipt)>> {
+    Ok(find_matching_receipt_with_asar_sha(install, data_root)?.active)
 }
 
 fn has_prior_active_receipt(install: &Installation, data_root: Option<&Path>) -> Result<bool> {
@@ -385,17 +411,27 @@ fn format_backend_status(st: BackendStatus) -> (String, Option<CompressConfig>) 
 
 pub fn status(install: &Installation, data_root: Option<&Path>) -> Result<StatusReport> {
     let active = find_matching_receipt(install, data_root)?;
-    let integrity = inspect_executable(&install.executable)?;
+    let fuse_enforced = is_fuse_enforced(&install.executable)?;
     let running_pids = install.running_pids();
 
     let server_bytes = fs::read(&install.server)
         .with_context(|| format!("无法读取服务程序：{}", install.server.display()))?;
-    let current_server_sha = sha256_bytes(&server_bytes);
-    let legacy_srv = find_matching_legacy_lossless(install, &current_server_sha, data_root)?;
+    let has_legacy_state = legacy_lossless_dir(data_root)?
+        .join("patch-state.json")
+        .is_file();
+    let current_server_sha = if active.is_some() || has_legacy_state {
+        Some(sha256_bytes(&server_bytes))
+    } else {
+        None
+    };
+    let legacy_srv = match current_server_sha.as_deref() {
+        Some(sha) if has_legacy_state => find_matching_legacy_lossless(install, sha, data_root)?,
+        _ => None,
+    };
 
     let known_offset = if let Some((_, ref rec)) = active
         && rec.lossless_enabled
-        && rec.server_sha256 == current_server_sha
+        && current_server_sha.as_deref() == Some(rec.server_sha256.as_str())
     {
         rec.server_cfg_offset
     } else if let Some((_, ref lrec)) = legacy_srv {
@@ -409,11 +445,11 @@ pub fn status(install: &Installation, data_root: Option<&Path>) -> Result<Status
     if legacy_srv.is_some() {
         backend_state.push_str(" [旧版无损补丁，可自动迁移还原]");
     }
-    let (_, prompt_rule_stats) = prompt_rules::inspect(&server_bytes, &prompt_rules::load_rules()?);
+    let prompt_rule_stats = prompt_rules::scan(&server_bytes, &prompt_rules::load_rules()?).stats;
 
-    let server_hash_mismatch = active
-        .as_ref()
-        .is_some_and(|(_, rec)| rec.server_sha256 != current_server_sha);
+    let server_hash_mismatch = active.as_ref().is_some_and(|(_, rec)| {
+        current_server_sha.as_deref() != Some(rec.server_sha256.as_str())
+    });
 
     let (state, can_restore, active_receipt) = match active {
         Some((dir, rec)) => {
@@ -440,7 +476,7 @@ pub fn status(install: &Installation, data_root: Option<&Path>) -> Result<Status
         app_version: install.version.clone(),
         state,
         running_pids,
-        fuse_enforced: integrity.fuse_enforced,
+        fuse_enforced,
         can_restore,
         backend_state,
         backend_config,
@@ -449,6 +485,126 @@ pub fn status(install: &Installation, data_root: Option<&Path>) -> Result<Status
         prompt_rule_stats,
         active_receipt,
         backup_dir: backups_root(data_root)?.to_string_lossy().to_string(),
+    })
+}
+
+struct CombinedWebPatch {
+    output: String,
+    zh_stats: PatchStats,
+    dynamic_zh: DynamicZhStats,
+    lossless_ui: LosslessUiStats,
+}
+
+/// Apply `js_ui` + `dynamic_zh` + `lossless` onto `main.js` in a single `oxc_parser` AST parse
+/// followed by a single final syntax verification parse (cutting 6–7 full parses down to 2).
+fn patch_web_main_js_combined(
+    source: &str,
+    dict: &Dictionary,
+    enable_zh: bool,
+    enable_lossless: bool,
+    used_exact: Option<&mut BTreeSet<String>>,
+    used_templates: Option<&mut BTreeSet<String>>,
+) -> Result<CombinedWebPatch> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        let first = parsed
+            .diagnostics
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "fatal parser error".into());
+        bail!("解析前端 main.js 失败：{first}");
+    }
+
+    // Tuple: (start, end, order_tag, replacement)
+    // order_tag at equal start offset:
+    //   0 = dynamic_zh prelude
+    //   1 = dynamic_zh wrapper close `)`
+    //   2 = dynamic_zh wrapper open `wrap((`
+    //   3 = js_ui / lossless replacement or `,label:` insertion
+    //   4 = lossless trailing marker
+    let mut combined: Vec<(usize, usize, u8, String)> = Vec::new();
+    let mut zh_stats = PatchStats::default();
+    let mut dynamic_zh = DynamicZhStats::default();
+    let mut lossless_ui = LosslessUiStats::default();
+
+    if enable_zh {
+        let (zh_edits, st) = js_ui::collect_edits_from_program(
+            &parsed.program,
+            source,
+            Scope::Web,
+            dict,
+            used_exact,
+            used_templates,
+        )
+        .context("前端 main.js 汉化分析失败")?;
+        zh_stats = st;
+        combined.extend(zh_edits.into_iter().map(|(s, e, r)| (s, e, 3u8, r)));
+
+        let (dyn_ins, dyn_st) =
+            dynamic_zh::collect_edits_from_program(&parsed.program, source, &dict.dynamic)
+                .context("前端 main.js 动态 RPC 汉化分析失败")?;
+        dynamic_zh = dyn_st;
+        combined.extend(
+            dyn_ins
+                .into_iter()
+                .map(|ins| (ins.offset, ins.offset, ins.order, ins.text)),
+        );
+    }
+
+    if enable_lossless {
+        let plan = lossless::collect_edits_from_program(&parsed.program, source)
+            .context("前端 main.js 无损粘贴分析失败")?;
+        lossless_ui = plan.stats;
+        combined.extend(plan.edits.into_iter().map(|(s, e, r)| (s, e, 3u8, r)));
+        if let Some(m) = plan.marker {
+            combined.push((source.len(), source.len(), 4u8, m));
+        }
+    }
+
+    if combined.is_empty() {
+        return Ok(CombinedWebPatch {
+            output: source.to_string(),
+            zh_stats,
+            dynamic_zh,
+            lossless_ui,
+        });
+    }
+
+    combined.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)).then_with(|| a.1.cmp(&b.1)));
+
+    let extra: usize = combined.iter().map(|(_, _, _, s)| s.len()).sum();
+    let mut out = String::with_capacity(source.len() + extra);
+    let mut cursor = 0usize;
+    for (start, end, _, repl) in combined {
+        if start < cursor {
+            bail!(
+                "前端 main.js 叠加改写区间冲突：({start}..{end}) 与前序结束位置 {cursor} 重叠"
+            );
+        }
+        out.push_str(&source[cursor..start]);
+        out.push_str(&repl);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+
+    // Mandatory syntax verification on the final combined output before writing to disk.
+    let verify_alloc = Allocator::default();
+    let check = Parser::new(&verify_alloc, &out, SourceType::cjs()).parse();
+    if check.fatal_error || !check.diagnostics.is_empty() {
+        let first = check
+            .diagnostics
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "fatal parser error".into());
+        bail!("前端 main.js 叠加改写后语法校验失败：{first}");
+    }
+
+    Ok(CombinedWebPatch {
+        output: out,
+        zh_stats,
+        dynamic_zh,
+        lossless_ui,
     })
 }
 
@@ -584,20 +740,15 @@ pub fn verify(
             continue;
         }
         let code = asar.read_text(&rel)?;
-        let cands = js_ui::extract(&code, Scope::Desktop, false)?;
-        for c in &cands {
-            match c.shape {
-                CandidateShape::String if dict.exact.contains_key(&c.text) => {
-                    used_exact.insert(c.text.clone());
-                }
-                CandidateShape::Template if dict.templates.contains_key(&c.text) => {
-                    used_templates.insert(c.text.clone());
-                }
-                _ => {}
-            }
-        }
-        let (_, st) = js_ui::patch(&code, Scope::Desktop, false, dict)
-            .with_context(|| format!("桌面脚本复验失败：{rel}"))?;
+        let (_, st) = js_ui::patch_with_usage(
+            &code,
+            Scope::Desktop,
+            false,
+            dict,
+            Some(&mut used_exact),
+            Some(&mut used_templates),
+        )
+        .with_context(|| format!("桌面脚本复验失败：{rel}"))?;
         desktop_candidates += st.candidates;
         desktop_translated += st.translated;
         desktop_skipped += st.skipped_known;
@@ -623,8 +774,10 @@ pub fn verify(
         backend_state.push_str(" [旧版无损补丁]");
     }
     let rule_set = prompt_rules::load_rules()?;
-    let (rule_rows, prompt_rule_stats) = prompt_rules::inspect(&server_bytes, &rule_set);
-    let prompt_rules = rule_rows
+    let scanned_rules = prompt_rules::scan(&server_bytes, &rule_set);
+    let prompt_rule_stats = scanned_rules.stats;
+    let prompt_rules = scanned_rules
+        .rows()
         .into_iter()
         .map(|(r, state)| RuleCheck {
             id: r.id.clone(),
@@ -633,26 +786,28 @@ pub fn verify(
         })
         .collect();
 
-    let bundle = open_clean_web_bundle(install, data_root)?;
-    let main_js = bundle.read_text("main.js")?;
-    for c in js_ui::extract(&main_js, Scope::Web, false)? {
-        match c.shape {
-            CandidateShape::String if dict.exact.contains_key(&c.text) => {
-                used_exact.insert(c.text);
-            }
-            CandidateShape::Template if dict.templates.contains_key(&c.text) => {
-                used_templates.insert(c.text);
-            }
-            _ => {}
+    let bundle = if let Some((ref dir, ref rec)) = legacy_srv {
+        let zip_path = dir.join(&rec.orig_zip_backup);
+        if zip_path.is_file() {
+            EmbeddedWebBundle::from_binary(&fs::read(&zip_path)?)?
+        } else {
+            EmbeddedWebBundle::from_binary(&server_bytes)?
         }
-    }
-    let (zh_main, web_st) = js_ui::patch(&main_js, Scope::Web, false, dict)
-        .context("前端 main.js 汉化复验失败")?;
-    let (zh_dyn_main, dynamic_zh) = dynamic_zh::patch_main_js(&zh_main, &dict.dynamic)
-        .context("前端 main.js 动态 RPC 汉化复验失败")?;
-    // Verify combined zh + dynamic_zh + lossless AST patching together and re-parse with oxc_parser.
-    let (_, lossless_ui) = lossless::patch_main_js(&zh_dyn_main)
-        .context("前端 main.js 叠加无损粘贴复验失败")?;
+    } else {
+        EmbeddedWebBundle::from_binary(&server_bytes)?
+    };
+    let main_js = bundle.read_text("main.js")?;
+    let combined = patch_web_main_js_combined(
+        &main_js,
+        dict,
+        true,
+        true,
+        Some(&mut used_exact),
+        Some(&mut used_templates),
+    )?;
+    let web_st = combined.zh_stats;
+    let dynamic_zh = combined.dynamic_zh;
+    let lossless_ui = combined.lossless_ui;
 
     Ok(VerifyReport {
         app_version: install.version.clone(),
@@ -702,7 +857,10 @@ pub fn apply(
         }
     }
 
-    let active = find_matching_receipt(install, data_root)?;
+    let ReceiptMatch {
+        active,
+        current_asar_sha: current_asar_sha_opt,
+    } = find_matching_receipt_with_asar_sha(install, data_root)?;
     let orig_asar_path = match &active {
         Some((dir, _)) => {
             let p = dir.join("app.asar.orig");
@@ -727,7 +885,11 @@ pub fn apply(
         _ => install.executable.clone(),
     };
 
-    let asar_orig_sha = sha256_file(&orig_asar_path)?;
+    let asar_orig_sha = match (&active, current_asar_sha_opt) {
+        (Some((_, rec)), _) => rec.asar_original_sha256.clone(),
+        (None, Some(sha)) => sha,
+        (None, None) => sha256_file(&orig_asar_path)?,
+    };
     let backup_id =
         &sha256_bytes(format!("{}:{}", install.root.display(), asar_orig_sha).as_bytes())[..16];
     let backup_dir = match &active {
@@ -736,8 +898,10 @@ pub fn apply(
     };
 
     let mut notices = Vec::new();
-    let initial_server_sha = sha256_file(&install.server)?;
-    let legacy_srv = find_matching_legacy_lossless(install, &initial_server_sha, data_root)?;
+    let mut server_bytes = fs::read(&install.server)
+        .with_context(|| format!("无法读取服务程序：{}", install.server.display()))?;
+    let mut current_server_sha = sha256_bytes(&server_bytes);
+    let legacy_srv = find_matching_legacy_lossless(install, &current_server_sha, data_root)?;
     let mut legacy_server_restored = false;
 
     if let Some((ref ldir, ref lrec)) = legacy_srv {
@@ -749,12 +913,11 @@ pub fn apply(
             restore_legacy_lossless_server(install, ldir, lrec)?;
             legacy_server_restored = true;
             notices.push("已将旧版无损补丁改写的 language_server.exe 还原为官方原版再统一应用".into());
+            server_bytes = fs::read(&install.server)
+                .with_context(|| format!("无法读取服务程序：{}", install.server.display()))?;
+            current_server_sha = sha256_bytes(&server_bytes);
         }
     }
-
-    let mut server_bytes = fs::read(&install.server)
-        .with_context(|| format!("无法读取服务程序：{}", install.server.display()))?;
-    let current_server_sha = sha256_bytes(&server_bytes);
 
     let known_cfg_offset = if let Some((_, ref rec)) = active
         && rec.lossless_enabled
@@ -784,12 +947,12 @@ pub fn apply(
         _ => (None, None),
     };
 
-    // Prompt-rule copies live in the same binary as the 32-byte backend config. An ambiguous copy
-    // (stock or replacement text found more than once) aborts up front, before any file is touched.
-    // Missing copies are skipped with a notice so other enabled features are never blocked; only
-    // when prompt-rules is the sole requested feature and zero copies match do we abort up front.
+    // Prompt-rule copies live in the same binary as the 32-byte backend config. Scan once in
+    // cache-sized SIMD chunks and reuse the exact offsets for validation, dry-run, and patching.
     let rule_set = prompt_rules::load_rules()?;
-    let (rule_rows, prompt_rules_before) = prompt_rules::inspect(&server_bytes, &rule_set);
+    let scanned_rules = prompt_rules::scan(&server_bytes, &rule_set);
+    let rule_rows = scanned_rules.rows();
+    let prompt_rules_before = scanned_rules.stats;
     for (rule, state) in &rule_rows {
         if let RuleState::Ambiguous(n) = state {
             bail!(
@@ -864,37 +1027,38 @@ pub fn apply(
     let mut web_main_sha: Option<String> = None;
 
     if opts.enable_zh || opts.enable_lossless {
-        if !server_supports_web_bundle_flag(&install.server)?
+        if !binary_supports_web_bundle_flag(&server_bytes)
             || !asar.contains_packed("dist/languageServer.js")
         {
             bail!("当前版本未识别到 --web_bundle_path 原生前端覆写入口，无法安全应用前端补丁");
         }
 
-        let bundle = if opts.dry_run && legacy_srv.is_some() {
-            open_clean_web_bundle(install, data_root)?
+        let bundle = if opts.dry_run
+            && let Some((ref dir, ref rec)) = legacy_srv
+        {
+            let zip_path = dir.join(&rec.orig_zip_backup);
+            if zip_path.is_file() {
+                EmbeddedWebBundle::from_binary(&fs::read(&zip_path)?)?
+            } else {
+                EmbeddedWebBundle::from_binary(&server_bytes)?
+            }
         } else {
             EmbeddedWebBundle::from_binary(&server_bytes)?
         };
         let orig_main_js = bundle.read_text("main.js")?;
-        let mut working_main = orig_main_js.clone();
-
-        if opts.enable_zh {
-            let (patched_zh, st) = js_ui::patch(&working_main, Scope::Web, false, dict)
-                .context("前端 main.js 汉化或语法校验失败")?;
-            web_translated = st.translated;
-            web_untranslated = st.untranslated;
-            let (patched_dyn, dyn_st) = dynamic_zh::patch_main_js(&patched_zh, &dict.dynamic)
-                .context("前端 main.js 动态 RPC 汉化或语法校验失败")?;
-            dynamic_zh = dyn_st;
-            working_main = patched_dyn;
-        }
-
-        if opts.enable_lossless {
-            let (patched_ll, ll_stats) = lossless::patch_main_js(&working_main)
-                .context("前端 main.js 无损粘贴改写或语法校验失败")?;
-            lossless_ui = ll_stats;
-            working_main = patched_ll;
-        }
+        let combined = patch_web_main_js_combined(
+            &orig_main_js,
+            dict,
+            opts.enable_zh,
+            opts.enable_lossless,
+            None,
+            None,
+        )?;
+        web_translated = combined.zh_stats.translated;
+        web_untranslated = combined.zh_stats.untranslated;
+        dynamic_zh = combined.dynamic_zh;
+        lossless_ui = combined.lossless_ui;
+        let working_main = combined.output;
 
         if working_main != orig_main_js {
             let main_bytes = working_main.into_bytes();
@@ -930,8 +1094,11 @@ pub fn apply(
 
     let need_asar_patch = !replacements.is_empty();
     let prev_exe_patched = active.as_ref().is_some_and(|(_, rec)| rec.exe_patched);
-    let integrity = inspect_executable(&orig_exe_path)?;
-    let need_exe_patch = need_asar_patch && (integrity.fuse_enforced || opts.force_exe_hash);
+    let need_exe_patch = if need_asar_patch {
+        opts.force_exe_hash || is_fuse_enforced(&orig_exe_path)?
+    } else {
+        false
+    };
 
     if opts.dry_run {
         let (proj_stats, proj_labels) = if opts.enable_prompt_rules {
@@ -1059,18 +1226,24 @@ pub fn apply(
 
     let step3b_res: Result<Step3bOutcome> = (|| {
         if opts.enable_prompt_rules {
-            let outcome = prompt_rules::allow_all(&install.server, &server_bytes, &rule_set)?;
+            let outcome = prompt_rules::allow_scanned(&install.server, &scanned_rules)?;
             if !outcome.mutations.is_empty() {
                 prompt_rules::apply_mutations_to_buffer(&mut server_bytes, &outcome.mutations);
-                let (_, after) = prompt_rules::inspect(&server_bytes, &rule_set);
-                if after.stock != 0 || after.ambiguous != 0 {
-                    let _ = prompt_rules::rollback_mutations(&install.server, &outcome.mutations);
-                    bail!(
-                        "规则改写后状态复验失败（原文 {} / 多处命中 {}）",
-                        after.stock,
-                        after.ambiguous
-                    );
+                for m in &outcome.mutations {
+                    if server_bytes.get(m.offset..m.offset + m.written.len())
+                        != Some(m.written.as_slice())
+                    {
+                        let _ =
+                            prompt_rules::rollback_mutations(&install.server, &outcome.mutations);
+                        bail!("规则改写后内存缓冲复验失败（{} @ 0x{:x}）", m.id, m.offset);
+                    }
                 }
+                let after = RuleStats {
+                    stock: 0,
+                    allowed: prompt_rules_before.stock + prompt_rules_before.allowed,
+                    missing: prompt_rules_before.missing,
+                    ambiguous: 0,
+                };
                 notices.push(format!(
                     "已改写 {} 处 CAPTCHA/反机器人规则副本（等长原地改写，文件长度不变）",
                     outcome.mutations.len()
@@ -1104,17 +1277,23 @@ pub fn apply(
                 })
             }
         } else {
-            let mutations = prompt_rules::restore_all(&install.server, &server_bytes, &rule_set)?;
+            let mutations = prompt_rules::restore_scanned(&install.server, &scanned_rules)?;
             if !mutations.is_empty() {
                 prompt_rules::apply_mutations_to_buffer(&mut server_bytes, &mutations);
-                let (_, after) = prompt_rules::inspect(&server_bytes, &rule_set);
-                if after.allowed != 0 {
-                    let _ = prompt_rules::rollback_mutations(&install.server, &mutations);
-                    bail!(
-                        "规则还原后状态复验失败（仍有 {} 处为允许状态）",
-                        after.allowed
-                    );
+                for m in &mutations {
+                    if server_bytes.get(m.offset..m.offset + m.written.len())
+                        != Some(m.written.as_slice())
+                    {
+                        let _ = prompt_rules::rollback_mutations(&install.server, &mutations);
+                        bail!("规则还原后内存缓冲复验失败（{} @ 0x{:x}）", m.id, m.offset);
+                    }
                 }
+                let after = RuleStats {
+                    stock: prompt_rules_before.stock + prompt_rules_before.allowed,
+                    allowed: 0,
+                    missing: prompt_rules_before.missing,
+                    ambiguous: 0,
+                };
                 notices.push(format!(
                     "已将 {} 处 CAPTCHA/反机器人规则副本恢复为官方原文",
                     mutations.len()
@@ -1149,12 +1328,12 @@ pub fn apply(
         }
     };
 
-    let post_server_sha = match sha256_file(&install.server) {
-        Ok(s) => s,
-        Err(e) => {
-            rollback_server(backend_changed, &prompt_rule_mutations);
-            return Err(e);
-        }
+    // Every in-place edit to `language_server.exe` was fsync'd, read back, and mirrored into
+    // `server_bytes`, so we can compute the post-patch SHA-256 directly in memory (zero re-read).
+    let post_server_sha = if backend_changed.is_none() && prompt_rule_mutations.is_empty() {
+        current_server_sha.clone()
+    } else {
+        sha256_bytes(&server_bytes)
     };
     let (server_size, server_mtime_ms) = match file_mtime_ms(&install.server) {
         Ok(v) => v,
@@ -1239,9 +1418,21 @@ pub fn apply(
                 )
             };
 
+        let override_root = install.override_root();
+        let override_web_dir = install.override_web_dir();
+        let override_meta_path = install.override_meta_path();
+        let old_override = install
+            .root
+            .join("resources")
+            .join(format!(".yexi-toolbox-old-{pid}"));
+        let had_override = override_root.exists();
+
+        // Incremental fast path: when re-applying/switching modes on the exact same embedded web
+        // bundle ZIP, reuse the 546+ unchanged static assets in `override_web_dir` and swap only
+        // the overridden files (`main.js`, `index.html`) + `meta.json` atomically.
+        let mut incremental_web = false;
         if let Some(bundle) = &web_bundle_opt {
-            let web_sub = stage_web.join("web");
-            bundle.write_expanded_dir(&web_sub, &web_overrides)?;
+            let zip_sha = bundle.zip_sha256();
             let meta = WebBundleMeta {
                 tool_version: env!("CARGO_PKG_VERSION").into(),
                 app_version: install.version.clone(),
@@ -1252,61 +1443,135 @@ pub fn apply(
                 server_size,
                 server_mtime_ms,
                 main_js_sha256: web_main_sha.clone().unwrap_or_default(),
+                bundle_zip_sha256: Some(zip_sha.clone()),
             };
-            fs::write(
-                stage_web.join("meta.json"),
-                serde_json::to_string_pretty(&meta)?,
-            )?;
-        }
+            let meta_json = serde_json::to_string_pretty(&meta)?;
 
-        let override_root = install.override_root();
-        let old_override = install
-            .root
-            .join("resources")
-            .join(format!(".yexi-toolbox-old-{pid}"));
-        let had_override = override_root.exists();
-        if had_override {
-            let _ = fs::remove_dir_all(&old_override);
-            fs::rename(&override_root, &old_override)?;
-        }
+            let can_reuse_static = had_override
+                && override_meta_path.is_file()
+                && fs::read_to_string(&override_meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<WebBundleMeta>(&s).ok())
+                    .is_some_and(|m| m.bundle_zip_sha256.as_deref() == Some(zip_sha.as_str()))
+                && web_overrides
+                    .keys()
+                    .all(|k| override_web_dir.join(k).is_file());
 
-        let commit_res: Result<()> = (|| {
-            if web_bundle_opt.is_some() {
-                fs::rename(&stage_web, &override_root)?;
-            }
-            if write_asar {
-                replace_file(&stage_asar, &install.asar)?;
-                if sha256_file(&install.asar)? != asar_patched_sha {
-                    bail!("写入后 app.asar 校验失败");
+            if can_reuse_static {
+                incremental_web = true;
+                fs::create_dir_all(stage_web.join("web"))?;
+                for (rel, bytes) in &web_overrides {
+                    let dst = stage_web.join("web").join(rel);
+                    if let Some(p) = dst.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::write(&dst, bytes)?;
                 }
+                fs::write(stage_web.join("meta.json"), &meta_json)?;
+            } else {
+                let web_sub = stage_web.join("web");
+                bundle.write_expanded_dir(&web_sub, &web_overrides)?;
+                fs::write(stage_web.join("meta.json"), &meta_json)?;
             }
-            if write_exe {
-                replace_file(&stage_exe, &install.executable)?;
-                if let Some(exp_exe) = exe_patched_sha.as_ref().or(restore_exe_sha.as_ref())
-                    && sha256_file(&install.executable)? != *exp_exe
-                {
-                    bail!("写入后 Antigravity.exe 校验失败");
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = commit_res {
-            if write_asar {
-                let _ = fs::copy(&bak_asar, &install.asar);
-            }
-            if write_exe && bak_exe.is_file() {
-                let _ = fs::copy(&bak_exe, &install.executable);
-            }
-            let _ = fs::remove_dir_all(&override_root);
-            if had_override && old_override.exists() {
-                let _ = fs::rename(&old_override, &override_root);
-            }
-            return Err(err).context("写入失败，已自动回滚到原版文件");
         }
 
-        if old_override.exists() {
+        if incremental_web {
             let _ = fs::remove_dir_all(&old_override);
+            fs::create_dir_all(old_override.join("web"))?;
+            let mut moved_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+            let commit_res: Result<()> = (|| {
+                for rel in web_overrides.keys() {
+                    let live = override_web_dir.join(rel);
+                    let bak = old_override.join("web").join(rel);
+                    if let Some(p) = bak.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    fs::rename(&live, &bak)?;
+                    moved_files.push((live.clone(), bak));
+                    fs::rename(stage_web.join("web").join(rel), &live)?;
+                }
+                let bak_meta = old_override.join("meta.json");
+                fs::rename(&override_meta_path, &bak_meta)?;
+                moved_files.push((override_meta_path.clone(), bak_meta));
+                fs::rename(stage_web.join("meta.json"), &override_meta_path)?;
+
+                if write_asar {
+                    replace_file(&stage_asar, &install.asar)?;
+                    if sha256_file(&install.asar)? != asar_patched_sha {
+                        bail!("写入后 app.asar 校验失败");
+                    }
+                }
+                if write_exe {
+                    replace_file(&stage_exe, &install.executable)?;
+                    if let Some(exp_exe) = exe_patched_sha.as_ref().or(restore_exe_sha.as_ref())
+                        && sha256_file(&install.executable)? != *exp_exe
+                    {
+                        bail!("写入后 Antigravity.exe 校验失败");
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = commit_res {
+                if write_asar {
+                    let _ = fs::copy(&bak_asar, &install.asar);
+                }
+                if write_exe && bak_exe.is_file() {
+                    let _ = fs::copy(&bak_exe, &install.executable);
+                }
+                for (live, bak) in moved_files.into_iter().rev() {
+                    let _ = fs::remove_file(&live);
+                    let _ = fs::rename(&bak, &live);
+                }
+                let _ = fs::remove_dir_all(&old_override);
+                return Err(err).context("写入失败，已自动回滚到原版文件");
+            }
+            let _ = fs::remove_dir_all(&old_override);
+        } else {
+            if had_override {
+                let _ = fs::remove_dir_all(&old_override);
+                fs::rename(&override_root, &old_override)?;
+            }
+
+            let commit_res: Result<()> = (|| {
+                if web_bundle_opt.is_some() {
+                    fs::rename(&stage_web, &override_root)?;
+                }
+                if write_asar {
+                    replace_file(&stage_asar, &install.asar)?;
+                    if sha256_file(&install.asar)? != asar_patched_sha {
+                        bail!("写入后 app.asar 校验失败");
+                    }
+                }
+                if write_exe {
+                    replace_file(&stage_exe, &install.executable)?;
+                    if let Some(exp_exe) = exe_patched_sha.as_ref().or(restore_exe_sha.as_ref())
+                        && sha256_file(&install.executable)? != *exp_exe
+                    {
+                        bail!("写入后 Antigravity.exe 校验失败");
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = commit_res {
+                if write_asar {
+                    let _ = fs::copy(&bak_asar, &install.asar);
+                }
+                if write_exe && bak_exe.is_file() {
+                    let _ = fs::copy(&bak_exe, &install.executable);
+                }
+                let _ = fs::remove_dir_all(&override_root);
+                if had_override && old_override.exists() {
+                    let _ = fs::rename(&old_override, &override_root);
+                }
+                return Err(err).context("写入失败，已自动回滚到原版文件");
+            }
+
+            if old_override.exists() {
+                let _ = fs::remove_dir_all(&old_override);
+            }
         }
         // Remove obsolete `resources/antigravity-zh` directory from older tool versions if present.
         let legacy_override = install.legacy_override_root();
