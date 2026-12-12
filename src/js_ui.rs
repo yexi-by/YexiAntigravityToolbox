@@ -5,16 +5,17 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, AssignmentExpression,
     AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, BindingPattern,
-    BindingProperty, CallExpression, Expression, Function, FunctionBody, MemberExpression,
-    NewExpression, ObjectExpression, ObjectMethodKind, ObjectPropertyKind, Program, PropertyKey,
-    Statement, StringLiteral, SwitchStatement, TemplateLiteral, VariableDeclarator,
+    BindingProperty, CallExpression, Expression, FormalParameters, Function, FunctionBody,
+    MemberExpression, NewExpression, ObjectExpression, ObjectMethodKind, ObjectPropertyKind,
+    Program, PropertyKey, Statement, StringLiteral, SwitchStatement, TemplateLiteral,
+    VariableDeclarator,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-use crate::dict::{Dictionary, split_template_parts};
+use crate::dict::{Dictionary, split_template_dst_parts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -330,7 +331,7 @@ fn render_js_template(
     translation: &str,
     expr_spans: &[(usize, usize)],
 ) -> Result<String> {
-    let (literals, slots) = split_template_parts(translation)?;
+    let (literals, slots) = split_template_dst_parts(translation)?;
     if slots.len() != expr_spans.len() {
         bail!(
             "模板表达式数量不匹配：代码有 {} 个，译文 {:?} 有 {} 个",
@@ -343,12 +344,14 @@ fn render_js_template(
     out.push('`');
     for (i, slot) in slots.iter().enumerate() {
         escape_template_quasi(&literals[i], &mut out);
-        let Some(&(es, ee)) = expr_spans.get(*slot) else {
-            bail!("模板占位符索引越界：{{{{{slot}}}}}");
+        let Some(&(es, ee)) = expr_spans.get(slot.index) else {
+            bail!("模板占位符索引越界：{{{{{}}}}}", slot.index);
         };
-        out.push_str("${");
-        out.push_str(&source[es..ee]);
-        out.push('}');
+        if !slot.suppressed {
+            out.push_str("${");
+            out.push_str(&source[es..ee]);
+            out.push('}');
+        }
     }
     escape_template_quasi(&literals[slots.len()], &mut out);
     out.push('`');
@@ -612,6 +615,8 @@ impl Collector {
             return;
         }
         let is_notification = obj_has_any_key(obj, &["title"]) && obj_has_any_key(obj, &["body"]);
+        let is_titled_message =
+            obj_has_any_key(obj, &["title"]) && obj_has_any_key(obj, &["message"]);
         let is_file_filter = obj_has_any_key(obj, &["name"]) && obj_has_any_key(obj, &["extensions"]);
         let is_ui_style_props = obj_has_any_key(obj, &["variant", "size"]);
         let is_noun_inflection = obj_has_all_keys(obj, &["lowercase", "lowercasePlural", "capitalized"]);
@@ -635,7 +640,9 @@ impl Collector {
                         self.collect_block_returns(&body.statements, "web:option", 68);
                     } else if let Some(kind) = web_config_object_key_kind(key_name) {
                         self.collect_block_returns(&body.statements, kind, 60);
-                    } else if is_notification && key_name == "body" {
+                    } else if (is_notification && key_name == "body")
+                        || (is_titled_message && key_name == "message")
+                    {
                         self.collect_block_returns(&body.statements, "web:notification", 65);
                     }
                 }
@@ -647,7 +654,9 @@ impl Collector {
             let Some(key_name) = prop_key_name(&prop.key) else {
                 continue;
             };
-            if is_notification && key_name == "body" {
+            if (is_notification && key_name == "body")
+                || (is_titled_message && key_name == "message")
+            {
                 self.collect_display_expr(&prop.value, "web:notification", 65);
                 continue;
             }
@@ -864,10 +873,15 @@ impl Collector {
             def_refs: HashMap<String, Vec<String>>,
             direct_sinks: HashSet<String>,
             unsafe_ids: HashSet<String>,
+            shadow_scopes: Vec<HashSet<String>>,
             depth: u8,
         }
 
         impl<'b> FlowScan<'b> {
+            fn is_shadowed(&self, name: &str) -> bool {
+                self.shadow_scopes.iter().any(|s| s.contains(name))
+            }
+
             fn record_def(&mut self, name: &str, expr: &Expression<'_>) {
                 let mut cands = Vec::new();
                 let mut refs = Vec::new();
@@ -883,7 +897,9 @@ impl Collector {
             fn mark_display_expr_sinks(&mut self, expr: &Expression<'_>) {
                 match expr.without_parentheses() {
                     Expression::Identifier(id) => {
-                        self.direct_sinks.insert(id.name.to_string());
+                        if !self.is_shadowed(id.name.as_str()) {
+                            self.direct_sinks.insert(id.name.to_string());
+                        }
                     }
                     Expression::ConditionalExpression(c) => {
                         self.mark_display_expr_sinks(&c.consequent);
@@ -910,7 +926,9 @@ impl Collector {
             fn record_ids_as_unsafe(&mut self, expr: &Expression<'_>) {
                 match expr.without_parentheses() {
                     Expression::Identifier(id) => {
-                        self.unsafe_ids.insert(id.name.to_string());
+                        if !self.is_shadowed(id.name.as_str()) {
+                            self.unsafe_ids.insert(id.name.to_string());
+                        }
                     }
                     Expression::ConditionalExpression(c) => {
                         self.record_ids_as_unsafe(&c.consequent);
@@ -922,6 +940,39 @@ impl Collector {
         }
 
         impl<'a, 'b> Visit<'a> for FlowScan<'b> {
+            fn visit_expression(&mut self, expr: &Expression<'a>) {
+                if self.depth >= 1 {
+                    match expr {
+                        Expression::ArrowFunctionExpression(arrow) => {
+                            self.shadow_scopes.push(collect_param_names(&arrow.params));
+                            walk::walk_arrow_function_expression(self, arrow);
+                            self.shadow_scopes.pop();
+                            return;
+                        }
+                        Expression::FunctionExpression(func) => {
+                            self.shadow_scopes.push(collect_param_names(&func.params));
+                            walk::walk_expression(self, expr);
+                            self.shadow_scopes.pop();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                walk::walk_expression(self, expr);
+            }
+
+            fn visit_statement(&mut self, stmt: &Statement<'a>) {
+                if self.depth >= 1
+                    && let Statement::FunctionDeclaration(func) = stmt
+                {
+                    self.shadow_scopes.push(collect_param_names(&func.params));
+                    walk::walk_statement(self, stmt);
+                    self.shadow_scopes.pop();
+                    return;
+                }
+                walk::walk_statement(self, stmt);
+            }
+
             fn visit_function_body(&mut self, inner: &FunctionBody<'a>) {
                 if self.depth > 2 {
                     return;
@@ -945,7 +996,7 @@ impl Collector {
                 if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left {
                     if self.depth == 1 && assign.operator == AssignmentOperator::Assign {
                         self.record_def(id.name.as_str(), &assign.right);
-                    } else {
+                    } else if !self.is_shadowed(id.name.as_str()) {
                         self.unsafe_ids.insert(id.name.to_string());
                     }
                 }
@@ -955,6 +1006,8 @@ impl Collector {
             fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
                 if !looks_like_schema_or_grammar_object(obj) {
                     let is_notif = obj_has_any_key(obj, &["title"]) && obj_has_any_key(obj, &["body"]);
+                    let is_titled_msg =
+                        obj_has_any_key(obj, &["title"]) && obj_has_any_key(obj, &["message"]);
                     for pk in &obj.properties {
                         if let ObjectPropertyKind::MethodProperty(method) = pk {
                             if method.kind != ObjectMethodKind::Set
@@ -962,7 +1015,8 @@ impl Collector {
                                 && (k == "children"
                                     || web_config_object_key_kind(k).is_some()
                                     || is_display_formatter_prop(k)
-                                    || (is_notif && k == "body"))
+                                    || (is_notif && k == "body")
+                                    || (is_titled_msg && k == "message"))
                                 && let Some(body) = &method.value.body
                             {
                                 mark_block_return_sinks(&body.statements, &mut self.direct_sinks);
@@ -978,6 +1032,7 @@ impl Collector {
                         if k == "children"
                             || web_config_object_key_kind(k).is_some()
                             || (is_notif && k == "body")
+                            || (is_titled_msg && k == "message")
                         {
                             if matches!(
                                 p.value.without_parentheses(),
@@ -999,11 +1054,17 @@ impl Collector {
             fn visit_binary_expression(&mut self, bin: &BinaryExpression<'a>) {
                 if matches!(
                     bin.operator,
-                    BinaryOperator::Equality
-                        | BinaryOperator::Inequality
-                        | BinaryOperator::StrictEquality
-                        | BinaryOperator::StrictInequality
-                        | BinaryOperator::In
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                ) {
+                    if !is_non_string_primitive(&bin.right) {
+                        self.record_ids_as_unsafe(&bin.left);
+                    }
+                    if !is_non_string_primitive(&bin.left) {
+                        self.record_ids_as_unsafe(&bin.right);
+                    }
+                } else if matches!(
+                    bin.operator,
+                    BinaryOperator::Equality | BinaryOperator::Inequality | BinaryOperator::In
                 ) {
                     self.record_ids_as_unsafe(&bin.left);
                     self.record_ids_as_unsafe(&bin.right);
@@ -1072,6 +1133,16 @@ impl Collector {
                             }
                         }
                     }
+                } else if call.arguments.len() == 2
+                    && call
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .is_some_and(is_permission_scope_expr)
+                {
+                    if let Some(arg0) = call.arguments[0].as_expression() {
+                        self.mark_display_expr_sinks(arg0);
+                    }
                 } else {
                     for arg in &call.arguments {
                         if let Some(e) = arg.as_expression() {
@@ -1089,6 +1160,7 @@ impl Collector {
             def_refs: HashMap::new(),
             direct_sinks: HashSet::new(),
             unsafe_ids: HashSet::new(),
+            shadow_scopes: Vec::new(),
             depth: 0,
         };
         scan.visit_function_body(body);
@@ -1429,6 +1501,27 @@ impl<'a> Visit<'a> for Collector {
                     && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
                 {
                     self.collect_display_expr(arg, "web:toast", 82);
+                } else if call.arguments.len() == 2
+                    && let Some(Expression::StringLiteral(lit)) = call
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .map(Expression::without_parentheses)
+                    && let Some(text) = lit.value.as_str()
+                    && text.contains(' ')
+                    && text.contains("__")
+                    && text.contains("_SLOT_")
+                {
+                    self.record_string(lit, "web:slot", 78);
+                } else if call.arguments.len() == 2
+                    && call
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .is_some_and(is_permission_scope_expr)
+                    && let Some(arg0) = call.arguments[0].as_expression()
+                {
+                    self.collect_display_expr(arg0, "web:option", 78);
                 }
             }
             Scope::Desktop => {
@@ -1467,8 +1560,17 @@ impl<'a> Visit<'a> for Collector {
     }
 
     fn visit_array_expression(&mut self, arr: &ArrayExpression<'a>) {
-        if self.scope == Scope::Web && arr.elements.len() >= 3 {
-            self.handle_web_screen_registry_array(arr);
+        if self.scope == Scope::Web {
+            if arr.elements.len() >= 3 {
+                self.handle_web_screen_registry_array(arr);
+            } else if arr.elements.len() == 2
+                && arr.elements[0]
+                    .as_expression()
+                    .is_some_and(is_permission_scope_expr)
+                && let Some(val_expr) = arr.elements[1].as_expression()
+            {
+                self.collect_display_expr(val_expr, "web:option", 78);
+            }
         }
         walk::walk_array_expression(self, arr);
     }
@@ -2156,9 +2258,12 @@ fn is_component_display_prop(key: &str) -> bool {
             | "tabLabel"
             | "bannerText"
             | "bannerTitle"
+            | "calloutBody"
     ) || key.ends_with("AriaLabel")
         || key.ends_with("Label")
         || (key.ends_with("Title") && key != "xLinkTitle")
+        || (key.ends_with("Heading")
+            && !matches!(key, "atxHeading" | "setextHeading" | "revealHeading"))
         || key.ends_with("Description")
         || key.ends_with("Text")
         || key.ends_with("Message")
@@ -2171,21 +2276,82 @@ fn web_config_object_key_kind(key: &str) -> Option<&'static str> {
     match key {
         "label" | "displayName" | "eyebrow" => Some("web:label"),
         "title" | "subtitle" | "heading" | "subheading" => Some("web:title"),
-        "description" | "hint" | "caption" | "summary" => Some("web:desc"),
+        "description" | "hint" | "caption" | "summary" | "calloutBody" => Some("web:desc"),
         "placeholder" => Some("web:placeholder"),
         "tooltip" | "tooltipContent" => Some("web:tooltip"),
         "emptyMessageSingular" | "emptyMessagePlural" | "projectNoun" => Some("web:noun"),
         "aria-label" | "ariaLabel" | "aria-description" | "ariaDescription" => Some("web:attr"),
         "xLinkTitle" | "xlinkTitle" | "rawText" | "mimeTypeLabel" | "ariaLabelledBy"
-        | "onMessage" | "insertText" | "getTitle" | "mentionText" | "rawSelectionText" => None,
+        | "onMessage" | "insertText" | "getTitle" | "mentionText" | "rawSelectionText"
+        | "atxHeading" | "setextHeading" | "revealHeading" => None,
         _ if key.ends_with("AriaLabel") => Some("web:attr"),
         _ if key.ends_with("Placeholder") => Some("web:placeholder"),
         _ if key.ends_with("Tooltip") => Some("web:tooltip"),
         _ if key.ends_with("Label") => Some("web:label"),
-        _ if key.ends_with("Title") => Some("web:title"),
+        _ if key.ends_with("Title") || key.ends_with("Heading") => Some("web:title"),
         _ if key.ends_with("Description") => Some("web:desc"),
         _ if key.ends_with("Text") || key.ends_with("Message") => Some("web:text"),
         _ => None,
+    }
+}
+
+fn collect_param_names(params: &FormalParameters<'_>) -> HashSet<String> {
+    fn walk_pat(pat: &BindingPattern<'_>, out: &mut HashSet<String>) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                out.insert(id.name.to_string());
+            }
+            BindingPattern::AssignmentPattern(a) => walk_pat(&a.left, out),
+            BindingPattern::ObjectPattern(obj) => {
+                for p in &obj.properties {
+                    walk_pat(&p.value, out);
+                }
+                if let Some(rest) = &obj.rest {
+                    walk_pat(&rest.argument, out);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for elem in arr.elements.iter().flatten() {
+                    walk_pat(elem, out);
+                }
+                if let Some(rest) = &arr.rest {
+                    walk_pat(&rest.argument, out);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for item in &params.items {
+        walk_pat(&item.pattern, &mut out);
+    }
+    if let Some(rest) = &params.rest {
+        walk_pat(&rest.rest.argument, &mut out);
+    }
+    out
+}
+
+fn is_permission_scope_expr(expr: &Expression<'_>) -> bool {
+    let Expression::StaticMemberExpression(outer) = expr.without_parentheses() else {
+        return false;
+    };
+    matches!(
+        outer.object.without_parentheses(),
+        Expression::StaticMemberExpression(inner) if inner.property.name == "PermissionScope"
+    )
+}
+
+fn is_non_string_primitive(expr: &Expression<'_>) -> bool {
+    match expr.without_parentheses() {
+        Expression::NumericLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BooleanLiteral(_) => true,
+        Expression::UnaryExpression(u)
+            if matches!(u.operator, oxc_ast::ast::UnaryOperator::Void) =>
+        {
+            true
+        }
+        Expression::Identifier(id) if id.name == "undefined" => true,
+        _ => false,
     }
 }
 
@@ -2598,5 +2764,85 @@ function View({ n, x, y, name }) {
             "M145 15 v585 v{{0}} v585 c2.667,10,9.667,15,21,15\nc10,0,16.667,-5,20,-15z",
             true
         ));
+    }
+
+    #[test]
+    fn extracts_240_titled_messages_headings_slots_permissions_and_suppressed_plurals() {
+        let mut src = String::new();
+        for _ in 0..10 {
+            src.push_str(r#"F.createElement("div",null,"Item");"#);
+        }
+        src.push_str(
+            r#"
+const card = {
+  defaultHeading: "Workspace Browser",
+  calloutHeading: "Waiting on you",
+  calloutBody: okc("Preview servers (e.g., __BROWSER_SLOT_0__).", { __BROWSER_SLOT_0__: null }),
+};
+const toast = { tag: "t", title: "Saved", message: "Link copied to clipboard." };
+function Invites(g, ok) {
+  if (g === 0) return null;
+  var u = g === 1 ? "1 invite" : `${g} invites`;
+  g = g === 1 ? "1 project invitation" : `${g} project invitations`;
+  var files = `${ok} File${ok === 1 ? "" : "s"} With Changes`;
+  return F.createElement("div", { "aria-label": g }, u, files);
+}
+function Perms(n, flag, target) {
+  var La = (gb, eb) => ({ gb, eb });
+  const pairs = [[L.PermissionScope.GLOBAL, "Yes, always allow"]];
+  La("Yes, allow this time", L.PermissionScope.ONCE);
+  let eb;
+  eb = flag ? i3("Yes, allow __PERMISSION_TARGET_SLOT__ in this conversation", target) : "Yes, save rule in this conversation";
+  La(eb, L.PermissionScope.CONVERSATION);
+  return pairs;
+}
+"#,
+        );
+        let mut dict = Dictionary::default();
+        dict.exact.insert("Item".into(), "条目".into());
+        dict.exact.insert("Workspace Browser".into(), "工作区浏览器".into());
+        dict.exact.insert("Waiting on you".into(), "等待你处理".into());
+        dict.exact.insert(
+            "Preview servers (e.g., __BROWSER_SLOT_0__).".into(),
+            "预览服务器（例如 __BROWSER_SLOT_0__）。".into(),
+        );
+        dict.exact.insert("Saved".into(), "已保存".into());
+        dict.exact
+            .insert("Link copied to clipboard.".into(), "链接已复制到剪贴板。".into());
+        dict.exact.insert("1 invite".into(), "1 条邀请".into());
+        dict.templates.insert("{{0}} invites".into(), "{{0}} 条邀请".into());
+        dict.exact
+            .insert("1 project invitation".into(), "1 条项目邀请".into());
+        dict.templates
+            .insert("{{0}} project invitations".into(), "{{0}} 条项目邀请".into());
+        dict.templates.insert(
+            "{{0}} File{{1}} With Changes".into(),
+            "{{0}} 个已更改文件{{!1}}".into(),
+        );
+        dict.exact
+            .insert("Yes, always allow".into(), "是，始终允许".into());
+        dict.exact
+            .insert("Yes, allow this time".into(), "是，仅本次允许".into());
+        dict.exact.insert(
+            "Yes, allow __PERMISSION_TARGET_SLOT__ in this conversation".into(),
+            "是，在此对话中允许 __PERMISSION_TARGET_SLOT__".into(),
+        );
+        dict.exact.insert(
+            "Yes, save rule in this conversation".into(),
+            "是，在此对话中保存规则".into(),
+        );
+
+        let (patched, stats) = patch(&src, Scope::Web, false, &dict).unwrap();
+        assert_eq!(stats.untranslated, 0);
+        assert!(patched.contains(r#"defaultHeading: "工作区浏览器""#));
+        assert!(patched.contains(r#"calloutHeading: "等待你处理""#));
+        assert!(patched.contains(r#"okc("预览服务器（例如 __BROWSER_SLOT_0__）。""#));
+        assert!(patched.contains(r#"message: "链接已复制到剪贴板。""#));
+        assert!(patched.contains(r#""1 条项目邀请" : `${g} 条项目邀请`"#));
+        assert!(patched.contains("var files = `${ok} 个已更改文件`;"));
+        assert!(patched.contains(r#"[L.PermissionScope.GLOBAL, "是，始终允许"]"#));
+        assert!(patched.contains(r#"La("是，仅本次允许", L.PermissionScope.ONCE)"#));
+        assert!(patched.contains(r#"i3("是，在此对话中允许 __PERMISSION_TARGET_SLOT__""#));
+        assert!(patched.contains(r#""是，在此对话中保存规则""#));
     }
 }

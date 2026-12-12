@@ -88,15 +88,15 @@ impl Dictionary {
         for (src, dst) in &self.templates {
             let src_slots = parse_template_slots(src)
                 .with_context(|| format!("模板原文占位符无效：{src:?}"))?;
-            let dst_slots = parse_template_slots(dst)
+            let dst_slots = parse_template_dst_slots(dst)
                 .with_context(|| format!("模板译文占位符无效：{dst:?}（原文：{src:?}）"))?;
             let mut s_sorted = src_slots.clone();
-            let mut d_sorted = dst_slots.clone();
+            let mut d_sorted: Vec<usize> = dst_slots.iter().map(|s| s.index).collect();
             s_sorted.sort_unstable();
             d_sorted.sort_unstable();
             if s_sorted != d_sorted {
                 bail!(
-                    "模板占位符不匹配：原文 {src:?} 含 {src_slots:?}，译文 {dst:?} 含 {dst_slots:?}"
+                    "模板占位符不匹配：原文 {src:?} 含 {src_slots:?}，译文 {dst:?} 含 {d_sorted:?}"
                 );
             }
             if src_slots.is_empty() {
@@ -108,8 +108,11 @@ impl Dictionary {
                 if src.contains("{{") {
                     let mut s = parse_template_slots(src)
                         .with_context(|| format!("上下文 {ctx} 模板原文无效：{src:?}"))?;
-                    let mut d = parse_template_slots(dst)
-                        .with_context(|| format!("上下文 {ctx} 模板译文无效：{dst:?}"))?;
+                    let mut d: Vec<usize> = parse_template_dst_slots(dst)
+                        .with_context(|| format!("上下文 {ctx} 模板译文无效：{dst:?}"))?
+                        .into_iter()
+                        .map(|sl| sl.index)
+                        .collect();
                     s.sort_unstable();
                     d.sort_unstable();
                     if s != d {
@@ -122,7 +125,14 @@ impl Dictionary {
     }
 }
 
-/// Parse `{{0}}`, `{{1}}`, ... placeholder indices in appearance order.
+/// A parsed placeholder slot in a template translation (`{{0}}` or suppressed `{{!1}}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateSlot {
+    pub index: usize,
+    pub suppressed: bool,
+}
+
+/// Parse `{{0}}`, `{{1}}`, ... placeholder indices in appearance order (strictly for source keys).
 pub fn parse_template_slots(s: &str) -> Result<Vec<usize>> {
     let mut slots = Vec::new();
     let bytes = s.as_bytes();
@@ -147,8 +157,15 @@ pub fn parse_template_slots(s: &str) -> Result<Vec<usize>> {
     Ok(slots)
 }
 
-/// Split a template translation into alternating literal segments and expression indices.
-pub fn split_template_parts(s: &str) -> Result<(Vec<String>, Vec<usize>)> {
+/// Parse template translation slots, allowing `{{!n}}` to explicitly suppress English plural/inflection slots.
+pub fn parse_template_dst_slots(s: &str) -> Result<Vec<TemplateSlot>> {
+    let (_, slots) = split_template_dst_parts(s)?;
+    Ok(slots)
+}
+
+/// Split a template translation into alternating literal segments and slot descriptors
+/// (`{{n}}` emitted, `{{!n}}` explicitly suppressed).
+pub fn split_template_dst_parts(s: &str) -> Result<(Vec<String>, Vec<TemplateSlot>)> {
     let mut literals = Vec::new();
     let mut slots = Vec::new();
     let mut cur_start = 0;
@@ -158,12 +175,19 @@ pub fn split_template_parts(s: &str) -> Result<(Vec<String>, Vec<usize>)> {
         if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
             let start = i + 2;
             let Some(rel_end) = s[start..].find("}}") else {
-                bail!("未闭合的占位符");
+                bail!("未闭合的占位符，位置 {i}");
             };
             let inner = &s[start..start + rel_end];
-            let idx: usize = inner.parse()?;
+            let (suppressed, digits) = match inner.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, inner),
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("占位符索引必须为非负整数：{{{{{inner}}}}}");
+            }
+            let index: usize = digits.parse()?;
             literals.push(s[cur_start..i].to_string());
-            slots.push(idx);
+            slots.push(TemplateSlot { index, suppressed });
             i = start + rel_end + 2;
             cur_start = i;
         } else {
@@ -172,6 +196,21 @@ pub fn split_template_parts(s: &str) -> Result<(Vec<String>, Vec<usize>)> {
     }
     literals.push(s[cur_start..].to_string());
     Ok((literals, slots))
+}
+
+/// Split a template translation into alternating literal segments and expression indices.
+pub fn split_template_parts(s: &str) -> Result<(Vec<String>, Vec<usize>)> {
+    let (literals, slots) = split_template_dst_parts(s)?;
+    let indices = slots
+        .into_iter()
+        .map(|slot| {
+            if slot.suppressed {
+                bail!("不支持忽略占位符 {{{{!{}}}}}", slot.index);
+            }
+            Ok(slot.index)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((literals, indices))
 }
 
 #[cfg(test)]
@@ -192,10 +231,42 @@ mod tests {
     }
 
     #[test]
+    fn validates_explicitly_suppressed_plural_slots() {
+        let mut dict = Dictionary::default();
+        dict.templates.insert(
+            "{{0}} File{{1}} With Changes".into(),
+            "{{0}} 个已更改文件{{!1}}".into(),
+        );
+        dict.validate().unwrap();
+        let (lits, slots) = split_template_dst_parts("{{0}} 个已更改文件{{!1}}").unwrap();
+        assert_eq!(lits, vec!["", " 个已更改文件", ""]);
+        assert_eq!(
+            slots,
+            vec![
+                TemplateSlot {
+                    index: 0,
+                    suppressed: false
+                },
+                TemplateSlot {
+                    index: 1,
+                    suppressed: true
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_mismatched_or_duplicated_slots() {
         let mut dict = Dictionary::default();
         dict.templates
             .insert("{{0}} of {{1}}".into(), "{{0}} / {{0}}".into());
         assert!(dict.validate().is_err());
+
+        // Suppressed slot marker is disallowed in source keys.
+        let mut bad_src = Dictionary::default();
+        bad_src
+            .templates
+            .insert("{{0}} File{{!1}}".into(), "{{0}} 个文件{{!1}}".into());
+        assert!(bad_src.validate().is_err());
     }
 }
