@@ -988,6 +988,111 @@ fn incremental_web_override_reuses_static_assets_and_handles_combined_dynamic_zh
     );
 }
 
+#[test]
+fn i18n_catalog_activates_zh_fills_gaps_and_restores_on_no_zh_switch() {
+    let tmp = TempDir::new("i18n-catalog");
+    let app_dir = tmp.path().join("app");
+    let data_dir = tmp.path().join("data");
+    create_fixture(&app_dir, false);
+
+    // Replace server binary with one whose embedded web ZIP carries 2.41+ `i18n/*.json` catalogs
+    // and the `{ enabled, appConfigLocale }` i18n bootstrap call inside `main.js`.
+    let main_js = format!(
+        "{}\nconst bootI18n = dRe({{enabled:MQe(),appConfigLocale:window.__APP_CONFIG__?.locale||void 0}});\nasync function paste(f,u){{return[await oEb(f,1048576,1024),await iQ(u,\"image/png\",1048576,1024)];}}\n",
+        (0..10)
+            .map(|_| r#"F.createElement("button",null,"Close");"#)
+            .collect::<String>()
+    );
+    let en_json = r#"{"1":{"message":"Official OK"},"2":{"message":"Expand table"},"3":{"message":"MCP"}}"#;
+    let zh_json = r#"{"1":{"message":"官方已译"},"2":{"message":"Expand table"},"3":{"message":"MCP"}}"#;
+
+    let mut zip_buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut zip_buf);
+        w.start_file("index.html", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"<!doctype html><html lang=\"en\"><body><script src=\"/main.js\"></script></body></html>").unwrap();
+        w.start_file("main.js", SimpleFileOptions::default()).unwrap();
+        w.write_all(main_js.as_bytes()).unwrap();
+        w.start_file("i18n/en.json", SimpleFileOptions::default()).unwrap();
+        w.write_all(en_json.as_bytes()).unwrap();
+        w.start_file("i18n/zh-CN.json", SimpleFileOptions::default()).unwrap();
+        w.write_all(zh_json.as_bytes()).unwrap();
+        w.finish().unwrap();
+    }
+    let mut srv = b"FAKE_GO_BINARY_WITH_--web_bundle_path_FLAG_".to_vec();
+    srv.extend_from_slice(&CompressConfig::ORIGINAL.to_le_bytes());
+    srv.extend_from_slice(b"_PAD_");
+    srv.extend_from_slice(&zip_buf.into_inner());
+    let server_path = app_dir.join("resources").join("bin").join("language_server.exe");
+    fs::write(&server_path, &srv).unwrap();
+
+    let mut dict = sample_dict("关闭");
+    dict.exact.insert("Official OK".into(), "不应覆盖官方".into());
+    dict.exact.insert("Expand table".into(), "展开表格".into());
+    dict.skip.insert("MCP".into());
+
+    let install = Installation::from_root(&app_dir).unwrap();
+
+    // 1. Verify reports i18n catalog gap stats + locale activation site.
+    let rep = patcher::verify(&install, &dict, Some(&data_dir)).unwrap();
+    assert!(rep.i18n_catalog.present);
+    assert_eq!(rep.i18n_catalog.total_keys, 3);
+    assert_eq!(rep.i18n_catalog.official_translated, 1);
+    assert_eq!(rep.i18n_catalog.patched_gaps, 1);
+    assert_eq!(rep.i18n_catalog.skipped_known, 1);
+    assert_eq!(rep.i18n_catalog.untranslated, 0);
+    assert_eq!(rep.i18n_catalog.locale_hook_sites, 1);
+
+    // 2. Apply with zh + lossless enabled.
+    let sum = patcher::apply(
+        &install,
+        &dict,
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: true,
+            enable_lossless: true,
+            enable_prompt_rules: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum.i18n_catalog.patched_gaps, 1);
+    assert_eq!(sum.i18n_catalog.locale_hook_sites, 1);
+
+    let patched_main = fs::read_to_string(install.override_web_dir().join("main.js")).unwrap();
+    assert!(patched_main.contains(r#"enabled:!0,appConfigLocale:"zh-CN""#));
+    let patched_zh: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(install.override_web_dir().join("i18n").join("zh-CN.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(patched_zh["1"]["message"], "官方已译");
+    assert_eq!(patched_zh["2"]["message"], "展开表格");
+    assert_eq!(patched_zh["3"]["message"], "MCP");
+
+    // 3. Switch to `--no-zh` (lossless-only) via incremental fast path -> restores stock `i18n/zh-CN.json` and `main.js` locale.
+    patcher::apply(
+        &install,
+        &dict,
+        Some(&data_dir),
+        ApplyOptions {
+            enable_zh: false,
+            enable_lossless: true,
+            enable_prompt_rules: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let en_main = fs::read_to_string(install.override_web_dir().join("main.js")).unwrap();
+    assert!(!en_main.contains(r#"appConfigLocale:"zh-CN""#));
+    let restored_zh =
+        fs::read_to_string(install.override_web_dir().join("i18n").join("zh-CN.json")).unwrap();
+    assert_eq!(restored_zh, zh_json);
+
+    // 4. Full restore returns exact original server binary.
+    patcher::restore(&install, Some(&data_dir)).unwrap();
+    assert_eq!(fs::read(&server_path).unwrap(), srv);
+}
+
 fn find_unique(hay: &[u8], needle: &[u8]) -> usize {
     let hits: Vec<usize> = hay
         .windows(needle.len())

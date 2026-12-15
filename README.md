@@ -1,6 +1,6 @@
 # yexi 个人反重力工具箱（YexiAntigravityToolbox）
 
-适用于 **Windows x64** 版 **Antigravity App**（当前适配 **2.40.0**）的离线静态工具箱，集成**简体中文汉化**、**图片无损粘贴**与**验证码 / 反机器人规则放开**。
+适用于 **Windows x64** 版 **Antigravity App**（当前适配 **2.41.1**）的离线静态工具箱，集成**简体中文汉化**、**图片无损粘贴**与**验证码 / 反机器人规则放开**。
 
 基于 Rust（Edition 2024 + `oxc_parser`）编写，单文件原生 `.exe`（约 2.7 MB），零运行时依赖、无联网行为、无后台常驻进程，支持自动检测安装目录、原版备份与一键逐字节恢复。
 
@@ -20,9 +20,10 @@
 ## 功能简介
 
 1. **简体中文汉化**
-   - **静态 AST 汉化**：基于 `oxc_parser` 精确改写桌面壳（`resources/app.asar`）与前端 Web UI（通过 `language_server.exe` 原生 `--web_bundle_path` 挂载，覆盖菜单、子菜单、项目列表右键菜单、设置页、弹窗与提示等），写入前强制复验 JS 语法。
+   - **官方 i18n 激活与漏译补齐（2.41+）**：自动通过 AST 激活官方内置 `i18n/zh-CN.json`（绕开 `enable-i18n` 实验开关与系统语言限制，同步启用中文 `Intl` 日期/复数格式），并基于官方 `i18n/en.json` 逐条校验 `$PLACEHOLDER$` 与 ICU 复数结构，无损补齐官方语言包中保留英文的 **559 处漏译**（总计 **6,911 / 6,957**，未译 0）。
+   - **静态 AST 汉化**：基于 `oxc_parser` 精确改写桌面壳（`resources/app.asar`）与前端 Web UI 尚未迁入 `i18n` 的静态文案（通过 `language_server.exe` 原生 `--web_bundle_path` 挂载，覆盖菜单、子菜单、托盘、弹窗与提示等），写入前强制复验 JS 语法。
    - **定向动态 RPC 汉化**：轻量包装插件市场、引导角色、配额/订阅方案与远端界面布局等 RPC 展示字段，补齐 **9 个插件市场货架**、**118 个官方/合作插件中文简介**、**界面布局卡片**（知识工作 / 软件工程）及**配额动态刷新时长**；不触碰代码、终端、模型名、对话正文与任意 DOM。
-   - 内置词库共 **5,121 条**（精确 4,182 / 模板 760 / 动态 179），适配 Antigravity App **2.40.0**（桌面 98 处 + 前端 6,519 处静态位点）。
+   - 内置词库共 **5,553 条**（精确 4,612 / 模板 762 / 动态 179），适配 Antigravity App **2.41.1**（官方 i18n 6,957 条 + 桌面 100 处 + 前端静态 827 处，并向下兼容 2.38～2.40 旧版全静态前端）。
 2. **图片无损粘贴**
    - **前端 AST 直通**：取消聊天框粘贴/上传时的 `1024 px / 1 MiB` Canvas 降采样与转码，PNG / JPEG / WebP / GIF 原字节直通；保留 SVG 转 PNG 与 `320 px` 缩略图生成。
    - **后端 32 字节配置补丁**：原地修改 `language_server.exe` 中的 `DefaultCompressConfig`（文件长度严格不变），默认上限 `MaxBytes = 20 MiB (Base64)`、`MaxSide = 100000 px`、`JPEGQuality = 100`、`TranscodeMinBytes = 0`（禁用 PNG 强转 JPEG），支持 **50 MiB 探测模式**与自定义参数。
@@ -42,7 +43,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | 操作系统 | Windows 10 / 11（64 位 x64） |
-| 目标软件 | Google Antigravity App 桌面客户端（当前适配 **2.40.0**；不适用于 macOS / Linux 或 IDE 插件） |
+| 目标软件 | Google Antigravity App 桌面客户端（当前适配 **2.41.1**；不适用于 macOS / Linux 或 IDE 插件） |
 | 额外依赖 | **无需**安装 Rust、Python、Node.js 或 .NET |
 | 权限要求 | 默认用户目录安装无需管理员权限（若安装在 `Program Files`，请右键「以管理员身份运行」） |
 
@@ -98,7 +99,7 @@
 
 ### 第 5 步：等待完成并重启验证
 
-几秒钟后屏幕会显示 `[完成] Antigravity 2.40.0 补丁处理完成` 及命中统计：
+几秒钟后屏幕会显示 `[完成] Antigravity 2.41.1 补丁处理完成` 及命中统计：
 
 1. 看到 **`是否立即启动 Antigravity App？[Y/n]:`** 时直接**按回车**重启（会自动沿用桌面/开始菜单/任务栏快捷方式中的启动参数，例如 `--remote-debugging-port=0`）。
 2. **如何确认已生效**：
@@ -141,7 +142,7 @@
 | 路径 | 改动内容 | 能否逐字节恢复 |
 | --- | --- | :---: |
 | `resources/app.asar` | 启用汉化或无损粘贴时汉化桌面壳菜单/弹窗脚本，并注入轻量 `--web_bundle_path` 启动钩子（`yexi-antigravity-toolbox.js`）；仅启用规则放开时不修改 | 是（从 `app.asar.orig` 还原） |
-| `resources/yexi-antigravity-toolbox/` | 展开的前端覆写目录（汉化/无损改写后的 `main.js`）与 `meta.json` 哈希校验文件 | 是（恢复时整目录删除） |
+| `resources/yexi-antigravity-toolbox/` | 展开的前端覆写目录（汉化/无损改写后的 `main.js`、补齐漏译后的 `i18n/zh-CN.json`、`index.html`）与 `meta.json` 哈希校验文件 | 是（恢复时整目录删除） |
 | `resources/bin/language_server.exe` | 启用无损粘贴时原地改写唯一匹配的 32 字节 `DefaultCompressConfig`；启用验证码规则放开时原地等长改写 6 组内置提示词规则（共 8 处副本，文件大小严格不变） | 是（还原为官方默认 32 字节与官方规则原文并校验 SHA-256） |
 | `Antigravity.exe` | 当 Electron ASAR 完整性 fuse 未开启（或仅启用规则放开未修改 `app.asar`）时**完全不修改**，保留原始数字签名；仅当修改了 `app.asar` 且 fuse 开启或显式指定 `--force-exe-hash` 时同步更新哈希 | 是（从 `Antigravity.exe.orig` 还原） |
 | `%LOCALAPPDATA%\YexiAntigravityToolbox\` | 存放原版文件备份与 `receipt.json` 校验清单 | — |

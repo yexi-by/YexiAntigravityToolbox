@@ -289,6 +289,18 @@ fn run_subcommand(cli: &Cli, cmd: &Commands) -> Result<()> {
                 "前端 UI ：命中 {} / 保留 {} / 未译 {}（候选 {}）",
                 rep.web_translated, rep.web_skipped, rep.web_untranslated, rep.web_candidates
             );
+            if rep.i18n_catalog.present {
+                let ic = rep.i18n_catalog;
+                println!(
+                    "官方 i18n：总计 {} / 官方已译 {} / 补齐漏译 {} / 保留 {} / 未译 {}（激活位点 {} 处）",
+                    ic.total_keys,
+                    ic.official_translated,
+                    ic.patched_gaps,
+                    ic.skipped_known,
+                    ic.untranslated,
+                    ic.locale_hook_sites
+                );
+            }
             println!(
                 "未命中词条：exact {} 条，templates {} 条",
                 rep.unused_exact, rep.unused_templates
@@ -539,6 +551,17 @@ fn run_interactive(cli: &Cli) -> Result<()> {
                             rep.web_translated,
                             rep.web_untranslated
                         );
+                        if rep.i18n_catalog.present {
+                            let ic = rep.i18n_catalog;
+                            println!(
+                                "官方 i18n：官方已译 {} + 补齐 {} / 保留 {} / 未译 {}（激活 {} 处）",
+                                ic.official_translated,
+                                ic.patched_gaps,
+                                ic.skipped_known,
+                                ic.untranslated,
+                                ic.locale_hook_sites
+                            );
+                        }
                         println!(
                             "无损前端：fileSites={}，dataUrlSites={} | 后端：{}",
                             rep.lossless_ui.file_sites,
@@ -699,10 +722,17 @@ fn print_status_card(st: &patcher::StatusReport, dict: &Dictionary) {
     if let Some(ref rec) = st.active_receipt {
         let mut feats = Vec::new();
         if rec.zh_enabled {
-            feats.push(format!(
-                "汉化（桌面 {} / 前端 {}）",
-                rec.desktop_translated, rec.web_translated
-            ));
+            if rec.i18n_patched > 0 {
+                feats.push(format!(
+                    "汉化（桌面 {} / 前端 {} / i18n 补齐 {}）",
+                    rec.desktop_translated, rec.web_translated, rec.i18n_patched
+                ));
+            } else {
+                feats.push(format!(
+                    "汉化（桌面 {} / 前端 {}）",
+                    rec.desktop_translated, rec.web_translated
+                ));
+            }
         }
         if rec.lossless_enabled {
             feats.push(format!(
@@ -761,6 +791,17 @@ fn print_apply_summary(sum: &patcher::ApplySummary) {
             sum.web_untranslated,
             sum.dynamic_zh.total_sites()
         );
+        if sum.i18n_catalog.present {
+            let ic = sum.i18n_catalog;
+            println!(
+                "  官方 i18n：激活 zh-CN（{} 处）+ 补齐漏译 {} 条（总计已译 {}/{}，未译 {}）",
+                ic.locale_hook_sites,
+                ic.patched_gaps,
+                ic.total_translated(),
+                ic.total_keys,
+                ic.untranslated
+            );
+        }
     } else {
         println!("  中文汉化：未启用（保持英文界面）");
     }

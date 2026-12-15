@@ -13,6 +13,7 @@ use crate::asar::AsarArchive;
 use crate::bundle::{EmbeddedWebBundle, binary_supports_web_bundle_flag, patch_index_html};
 use crate::dict::Dictionary;
 use crate::dynamic_zh::{self, DynamicZhStats};
+use crate::i18n_catalog::{self, EN_CATALOG_PATH, I18nCatalogStats, ZH_CATALOG_PATH};
 use crate::integrity::{is_fuse_enforced, patch_executable_hash};
 use crate::js_ui::{self, CandidateShape, PatchStats, Scope};
 use crate::locate::{Installation, default_data_root, file_mtime_ms};
@@ -99,6 +100,8 @@ pub struct PatchReceipt {
     pub web_untranslated: usize,
     #[serde(default)]
     pub desktop_untranslated: usize,
+    #[serde(default)]
+    pub i18n_patched: usize,
 }
 
 /// Optional migrated backup record from legacy Python `antigravity-lossless-paste`,
@@ -163,6 +166,7 @@ pub struct ApplySummary {
     pub desktop_untranslated: usize,
     pub web_translated: usize,
     pub web_untranslated: usize,
+    pub i18n_catalog: I18nCatalogStats,
     pub dynamic_zh: DynamicZhStats,
     pub lossless_ui: LosslessUiStats,
     pub lossless_backend_offset: Option<usize>,
@@ -228,6 +232,7 @@ pub struct VerifyReport {
     pub web_translated: usize,
     pub web_skipped: usize,
     pub web_untranslated: usize,
+    pub i18n_catalog: I18nCatalogStats,
     pub unused_exact: usize,
     pub unused_templates: usize,
     pub dynamic_zh: DynamicZhStats,
@@ -493,15 +498,17 @@ struct CombinedWebPatch {
     zh_stats: PatchStats,
     dynamic_zh: DynamicZhStats,
     lossless_ui: LosslessUiStats,
+    locale_hook_sites: usize,
 }
 
-/// Apply `js_ui` + `dynamic_zh` + `lossless` onto `main.js` in a single `oxc_parser` AST parse
-/// followed by a single final syntax verification parse (cutting 6–7 full parses down to 2).
+/// Apply `js_ui` + `i18n_catalog` locale activation + `dynamic_zh` + `lossless` onto `main.js`
+/// in a single `oxc_parser` AST parse followed by a single final syntax verification parse.
 fn patch_web_main_js_combined(
     source: &str,
     dict: &Dictionary,
     enable_zh: bool,
     enable_lossless: bool,
+    activate_i18n_locale: bool,
     used_exact: Option<&mut BTreeSet<String>>,
     used_templates: Option<&mut BTreeSet<String>>,
 ) -> Result<CombinedWebPatch> {
@@ -521,12 +528,13 @@ fn patch_web_main_js_combined(
     //   0 = dynamic_zh prelude
     //   1 = dynamic_zh wrapper close `)`
     //   2 = dynamic_zh wrapper open `wrap((`
-    //   3 = js_ui / lossless replacement or `,label:` insertion
+    //   3 = js_ui / i18n locale / lossless replacement or `,label:` insertion
     //   4 = lossless trailing marker
     let mut combined: Vec<(usize, usize, u8, String)> = Vec::new();
     let mut zh_stats = PatchStats::default();
     let mut dynamic_zh = DynamicZhStats::default();
     let mut lossless_ui = LosslessUiStats::default();
+    let mut locale_hook_sites = 0usize;
 
     if enable_zh {
         let (zh_edits, st) = js_ui::collect_edits_from_program(
@@ -540,6 +548,13 @@ fn patch_web_main_js_combined(
         .context("前端 main.js 汉化分析失败")?;
         zh_stats = st;
         combined.extend(zh_edits.into_iter().map(|(s, e, r)| (s, e, 3u8, r)));
+
+        if activate_i18n_locale {
+            let (loc_edits, loc_sites) =
+                i18n_catalog::collect_locale_activation_edits(&parsed.program);
+            locale_hook_sites = loc_sites;
+            combined.extend(loc_edits.into_iter().map(|(s, e, r)| (s, e, 3u8, r)));
+        }
 
         let (dyn_ins, dyn_st) =
             dynamic_zh::collect_edits_from_program(&parsed.program, source, &dict.dynamic)
@@ -568,6 +583,7 @@ fn patch_web_main_js_combined(
             zh_stats,
             dynamic_zh,
             lossless_ui,
+            locale_hook_sites,
         });
     }
 
@@ -605,6 +621,7 @@ fn patch_web_main_js_combined(
         zh_stats,
         dynamic_zh,
         lossless_ui,
+        locale_hook_sites,
     })
 }
 
@@ -684,6 +701,25 @@ pub fn extract_strings(
         entry.kinds.insert(c.kind.to_string());
         entry.files.insert("web/main.js".into());
         entry.count += 1;
+    }
+
+    if let (Some(en_json), Some(zh_json)) = (
+        bundle.read_text_optional(EN_CATALOG_PATH)?,
+        bundle.read_text_optional(ZH_CATALOG_PATH)?,
+    ) {
+        let gaps = i18n_catalog::extract_gap_messages(&en_json, &zh_json, dict, missing_only)?;
+        for (text, cnt) in gaps {
+            let entry = map.entry((text, "string", "web")).or_insert_with(|| Acc {
+                shape: "string",
+                scope: "web",
+                kinds: BTreeSet::new(),
+                files: BTreeSet::new(),
+                count: 0,
+            });
+            entry.kinds.insert("web:i18n".into());
+            entry.files.insert(format!("web/{ZH_CATALOG_PATH}"));
+            entry.count += cnt;
+        }
     }
 
     let mut exact_count = 0;
@@ -797,14 +833,27 @@ pub fn verify(
         EmbeddedWebBundle::from_binary(&server_bytes)?
     };
     let main_js = bundle.read_text("main.js")?;
+    let mut i18n_catalog = if let (Some(en_json), Some(zh_json)) = (
+        bundle.read_text_optional(EN_CATALOG_PATH)?,
+        bundle.read_text_optional(ZH_CATALOG_PATH)?,
+    ) {
+        let (_, st) =
+            i18n_catalog::patch_zh_catalog(&en_json, &zh_json, dict, Some(&mut used_exact))?;
+        st
+    } else {
+        I18nCatalogStats::default()
+    };
+
     let combined = patch_web_main_js_combined(
         &main_js,
         dict,
         true,
         true,
+        i18n_catalog.present,
         Some(&mut used_exact),
         Some(&mut used_templates),
     )?;
+    i18n_catalog.locale_hook_sites = combined.locale_hook_sites;
     let web_st = combined.zh_stats;
     let dynamic_zh = combined.dynamic_zh;
     let lossless_ui = combined.lossless_ui;
@@ -821,6 +870,7 @@ pub fn verify(
         web_translated: web_st.translated,
         web_skipped: web_st.skipped_known,
         web_untranslated: web_st.untranslated,
+        i18n_catalog,
         unused_exact: dict.exact.len().saturating_sub(used_exact.len()),
         unused_templates: dict.templates.len().saturating_sub(used_templates.len()),
         dynamic_zh,
@@ -1016,10 +1066,11 @@ pub fn apply(
         }
     }
 
-    // 2. Frontend web bundle (`main.js` + `index.html`) served via `--web_bundle_path`.
+    // 2. Frontend web bundle (`main.js` + `index.html` + optional `i18n/zh-CN.json`) served via `--web_bundle_path`.
     // Only required when zh or lossless frontend patching is enabled.
     let mut web_translated = 0usize;
     let mut web_untranslated = 0usize;
+    let mut i18n_catalog = I18nCatalogStats::default();
     let mut dynamic_zh = DynamicZhStats::default();
     let mut lossless_ui = LosslessUiStats::default();
     let mut web_overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -1045,12 +1096,18 @@ pub fn apply(
         } else {
             EmbeddedWebBundle::from_binary(&server_bytes)?
         };
+
+        let en_catalog_opt = bundle.read_text_optional(EN_CATALOG_PATH)?;
+        let zh_catalog_opt = bundle.read_text_optional(ZH_CATALOG_PATH)?;
+        let has_i18n = en_catalog_opt.is_some() && zh_catalog_opt.is_some();
+
         let orig_main_js = bundle.read_text("main.js")?;
         let combined = patch_web_main_js_combined(
             &orig_main_js,
             dict,
             opts.enable_zh,
             opts.enable_lossless,
+            has_i18n,
             None,
             None,
         )?;
@@ -1060,11 +1117,39 @@ pub fn apply(
         lossless_ui = combined.lossless_ui;
         let working_main = combined.output;
 
-        if working_main != orig_main_js {
+        let i18n_override_bytes: Option<Vec<u8>> = if let (Some(en_json), Some(zh_json)) =
+            (en_catalog_opt.as_deref(), zh_catalog_opt.as_deref())
+        {
+            if opts.enable_zh {
+                let (patched_zh, mut st) =
+                    i18n_catalog::patch_zh_catalog(en_json, zh_json, dict, None)?;
+                st.locale_hook_sites = combined.locale_hook_sites;
+                i18n_catalog = st;
+                Some(patched_zh.into_bytes())
+            } else {
+                // Keep/restore stock `i18n/zh-CN.json` when switching from zh -> `--no-zh`
+                // on the incremental fast path.
+                Some(zh_json.as_bytes().to_vec())
+            }
+        } else {
+            None
+        };
+
+        let i18n_changed = opts.enable_zh && i18n_catalog.patched_gaps > 0;
+        if working_main != orig_main_js || i18n_changed {
             let main_bytes = working_main.into_bytes();
             let main_hash = sha256_bytes(&main_bytes);
+            let cache_tag_hash = match (opts.enable_zh, &i18n_override_bytes) {
+                (true, Some(zh_b)) => {
+                    let mut buf = Vec::with_capacity(main_bytes.len() + zh_b.len());
+                    buf.extend_from_slice(&main_bytes);
+                    buf.extend_from_slice(zh_b);
+                    sha256_bytes(&buf)
+                }
+                _ => main_hash.clone(),
+            };
             let index_html = bundle.read_text("index.html")?;
-            let patched_html = patch_index_html(&index_html, &main_hash, opts.enable_zh);
+            let patched_html = patch_index_html(&index_html, &cache_tag_hash, opts.enable_zh);
 
             let ls_base = match replacements.get("dist/languageServer.js") {
                 Some(b) => String::from_utf8(b.clone())?,
@@ -1076,6 +1161,9 @@ pub fn apply(
 
             web_overrides.insert("main.js".into(), main_bytes);
             web_overrides.insert("index.html".into(), patched_html.into_bytes());
+            if let Some(zh_b) = i18n_override_bytes {
+                web_overrides.insert(ZH_CATALOG_PATH.into(), zh_b);
+            }
             web_main_sha = Some(main_hash);
             web_bundle_opt = Some(bundle);
         }
@@ -1086,6 +1174,8 @@ pub fn apply(
     if opts.enable_zh
         && desktop_translated == 0
         && web_translated == 0
+        && i18n_catalog.patched_gaps == 0
+        && i18n_catalog.locale_hook_sites == 0
         && !opts.enable_lossless
         && !has_prompt_work
     {
@@ -1143,6 +1233,7 @@ pub fn apply(
             desktop_untranslated,
             web_translated,
             web_untranslated,
+            i18n_catalog,
             dynamic_zh,
             lossless_ui,
             lossless_backend_offset: opts.enable_lossless.then_some(backend_offset).flatten(),
@@ -1620,6 +1711,7 @@ pub fn apply(
         web_translated,
         web_untranslated,
         desktop_untranslated,
+        i18n_patched: i18n_catalog.patched_gaps,
     };
     fs::write(
         backup_dir.join("receipt.json"),
@@ -1635,6 +1727,7 @@ pub fn apply(
         desktop_untranslated,
         web_translated,
         web_untranslated,
+        i18n_catalog,
         dynamic_zh,
         lossless_ui,
         lossless_backend_offset: opts.enable_lossless.then_some(backend_offset).flatten(),

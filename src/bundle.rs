@@ -74,6 +74,34 @@ impl EmbeddedWebBundle {
         Ok(content)
     }
 
+    pub fn read_text_optional(&self, name: &str) -> Result<Option<String>> {
+        let mut archive = ZipArchive::new(Cursor::new(&self.zip_bytes))?;
+        match archive.by_name(name) {
+            Ok(mut file) => {
+                let mut content = String::new();
+                file.read_to_string(&mut content)
+                    .with_context(|| format!("读取内嵌前端文件 {name} 失败"))?;
+                Ok(Some(content))
+            }
+            Err(zip::result::ZipError::FileNotFound) => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("读取内嵌前端文件 {name} 失败")),
+        }
+    }
+
+    pub fn read_bytes_optional(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let mut archive = ZipArchive::new(Cursor::new(&self.zip_bytes))?;
+        match archive.by_name(name) {
+            Ok(mut file) => {
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)
+                    .with_context(|| format!("读取内嵌前端文件 {name} 失败"))?;
+                Ok(Some(buf))
+            }
+            Err(zip::result::ZipError::FileNotFound) => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("读取内嵌前端文件 {name} 失败")),
+        }
+    }
+
     pub fn list_entries(&self) -> Result<Vec<String>> {
         let archive = ZipArchive::new(Cursor::new(&self.zip_bytes))?;
         let mut names = Vec::with_capacity(archive.len());
