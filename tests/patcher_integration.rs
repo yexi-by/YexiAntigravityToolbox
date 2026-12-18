@@ -1010,7 +1010,7 @@ fn i18n_catalog_activates_zh_fills_gaps_and_restores_on_no_zh_switch() {
     {
         let mut w = zip::ZipWriter::new(&mut zip_buf);
         w.start_file("index.html", SimpleFileOptions::default()).unwrap();
-        w.write_all(b"<!doctype html><html lang=\"en\"><body><script src=\"/main.js\"></script></body></html>").unwrap();
+        w.write_all(b"<!doctype html><html lang=\"en\"><body><script src=\"/main.js?v=6fc52447\"></script></body></html>").unwrap();
         w.start_file("main.js", SimpleFileOptions::default()).unwrap();
         w.write_all(main_js.as_bytes()).unwrap();
         w.start_file("i18n/en.json", SimpleFileOptions::default()).unwrap();
@@ -1061,6 +1061,10 @@ fn i18n_catalog_activates_zh_fills_gaps_and_restores_on_no_zh_switch() {
 
     let patched_main = fs::read_to_string(install.override_web_dir().join("main.js")).unwrap();
     assert!(patched_main.contains(r#"enabled:!0,appConfigLocale:"zh-CN""#));
+    let patched_html = fs::read_to_string(install.override_web_dir().join("index.html")).unwrap();
+    assert!(patched_html.contains("<html lang=\"zh-CN\">"));
+    assert!(!patched_html.contains("6fc52447"));
+    assert!(patched_html.contains("<script src=\"/main.js?v="));
     let patched_zh: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(install.override_web_dir().join("i18n").join("zh-CN.json")).unwrap(),
     )
@@ -1084,6 +1088,11 @@ fn i18n_catalog_activates_zh_fills_gaps_and_restores_on_no_zh_switch() {
     .unwrap();
     let en_main = fs::read_to_string(install.override_web_dir().join("main.js")).unwrap();
     assert!(!en_main.contains(r#"appConfigLocale:"zh-CN""#));
+    let en_html = fs::read_to_string(install.override_web_dir().join("index.html")).unwrap();
+    assert!(en_html.contains("<html lang=\"en\">"));
+    assert!(!en_html.contains("6fc52447"));
+    assert!(en_html.contains("<script src=\"/main.js?v="));
+    assert_ne!(en_html, patched_html);
     let restored_zh =
         fs::read_to_string(install.override_web_dir().join("i18n").join("zh-CN.json")).unwrap();
     assert_eq!(restored_zh, zh_json);

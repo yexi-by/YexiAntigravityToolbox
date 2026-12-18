@@ -165,8 +165,8 @@ impl EmbeddedWebBundle {
     }
 }
 
-/// Optionally update `<html lang="en">` to `zh-CN` and append a short version query parameter
-/// to `/main.js` so Chromium never serves a stale cached script.
+/// 按需将 `<html lang="en">` 改为 `zh-CN`，并把 `/main.js`（兼容无参及 2.41+ 自带 `?v=...` 参数）
+/// 的查询串替换为当前补丁摘要，避免 Chromium 复用旧版 `main.js` 或 `i18n/zh-CN.json` 缓存。
 pub fn patch_index_html(html: &str, main_js_hash: &str, set_zh_lang: bool) -> String {
     let tag = &main_js_hash[..main_js_hash.len().min(12)];
     let mut out = if set_zh_lang {
@@ -174,9 +174,27 @@ pub fn patch_index_html(html: &str, main_js_hash: &str, set_zh_lang: bool) -> St
     } else {
         html.to_string()
     };
-    let script_needle = "src=\"/main.js\"";
-    if out.contains(script_needle) {
-        out = out.replacen(script_needle, &format!("src=\"/main.js?v={tag}\""), 1);
+    let prefix = "src=\"/main.js";
+    let mut search_from = 0;
+    while let Some(rel_pos) = out[search_from..].find(prefix) {
+        let start = search_from + rel_pos;
+        let after_prefix = start + prefix.len();
+        let rest = &out[after_prefix..];
+        if rest.starts_with('"') {
+            out.replace_range(start..after_prefix + 1, &format!("src=\"/main.js?v={tag}\""));
+            break;
+        }
+        if rest.starts_with('?')
+            && let Some(quote_rel) = rest.find('"')
+            && !rest[..quote_rel].contains(['<', '>'])
+        {
+            out.replace_range(
+                start..after_prefix + quote_rel + 1,
+                &format!("src=\"/main.js?v={tag}\""),
+            );
+            break;
+        }
+        search_from = after_prefix;
     }
     out
 }
@@ -253,5 +271,22 @@ mod tests {
         );
         assert!(keep_en.contains("lang=\"en\""));
         assert!(keep_en.contains("/main.js?v=0123456789ab"));
+    }
+
+    #[test]
+    fn patch_index_html_replaces_existing_version_query_and_skips_other_prefixes() {
+        let html = concat!(
+            "<html lang=\"en\">",
+            "<script src=\"/main.js.bak\"></script>",
+            "<script defer src=\"/prism_bundle.js?v=87de4f69\"></script>",
+            "<script src=\"/main.js?v=6fc52447\"></script>",
+            "</html>"
+        );
+        let patched = patch_index_html(html, "abcdef0123456789", true);
+        assert!(patched.contains("<html lang=\"zh-CN\">"));
+        assert!(patched.contains("src=\"/main.js.bak\""));
+        assert!(patched.contains("src=\"/prism_bundle.js?v=87de4f69\""));
+        assert!(patched.contains("<script src=\"/main.js?v=abcdef012345\"></script>"));
+        assert!(!patched.contains("6fc52447"));
     }
 }
