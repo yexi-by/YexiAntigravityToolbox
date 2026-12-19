@@ -998,7 +998,7 @@ fn i18n_catalog_activates_zh_fills_gaps_and_restores_on_no_zh_switch() {
     // Replace server binary with one whose embedded web ZIP carries 2.41+ `i18n/*.json` catalogs
     // and the `{ enabled, appConfigLocale }` i18n bootstrap call inside `main.js`.
     let main_js = format!(
-        "{}\nconst bootI18n = dRe({{enabled:MQe(),appConfigLocale:window.__APP_CONFIG__?.locale||void 0}});\nasync function paste(f,u){{return[await oEb(f,1048576,1024),await iQ(u,\"image/png\",1048576,1024)];}}\n",
+        "{}\nconst bootI18n = dRe({{enabled:MQe(),appConfigLocale:window.__APP_CONFIG__?.locale||void 0}});\nasync function paste(f,u){{return[await l2b(f,3932160,2E3),await rO(u,\"image/png\",1048576,1024)];}}\n",
         (0..10)
             .map(|_| r#"F.createElement("button",null,"Close");"#)
             .collect::<String>()

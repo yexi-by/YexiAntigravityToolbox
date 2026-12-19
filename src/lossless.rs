@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 pub const UI_MARKER: &str = "__YEXI_LOSSLESS_PASTE__";
 const LEGACY_UI_MARKER: &str = "__AGY_LOSSLESS_PASTE__";
 
-const FRONTEND_MAX_BYTES: f64 = 1_048_576.0;
-const FRONTEND_MAX_SIDE: f64 = 1_024.0;
+/// 已知的全图压缩前端调用参数 `(maxBytes, maxSide)`：
+/// - `(1_048_576, 1_024)`：2.38～2.41 全量通道与 2.42+ 截图 `dataUrl` 通道
+/// - `(3_932_160, 2_000)`：2.42+ 文件粘贴/上传通道（对应 5 MiB Base64 / 2000 px）
+const FRONTEND_FULL_IMAGE_PROFILES: [(f64, f64); 2] = [
+    (1_048_576.0, 1_024.0),
+    (3_932_160.0, 2_000.0),
+];
 
 pub const DEFAULT_MAX_BYTES_MB: u64 = 20;
 pub const PROBE_MAX_BYTES_MB: u64 = 50;
@@ -297,7 +302,7 @@ pub fn collect_edits_from_program(
     let mut finder = SiteFinder { sites: Vec::new() };
     finder.visit_program(program);
     if finder.sites.is_empty() {
-        bail!("未在 main.js 中匹配到 1048576 / 1024 图片压缩调用点，可能官方版本逻辑已变化");
+        bail!("未在 main.js 中匹配到全图压缩调用点（1048576/1024 或 3932160/2000），可能官方版本逻辑已变化");
     }
 
     finder.sites.sort_by_key(|s| (s.call_start, s.call_end));
@@ -307,11 +312,13 @@ pub fn collect_edits_from_program(
     for site in &finder.sites {
         let callee = &source[site.callee_start..site.callee_end];
         let arg0 = &source[site.arg0_start..site.arg0_end];
+        let orig_max_bytes = &source[site.max_bytes_span.0..site.max_bytes_span.1];
+        let orig_max_side = &source[site.max_side_span.0..site.max_side_span.1];
         let replacement = match site.kind {
             SiteKind::File => {
                 stats.file_sites += 1;
                 format!(
-                    "((_f)=>{{if(_f&&typeof _f.arrayBuffer===\"function\"&&String(_f.type||\"\").toLowerCase()!==\"image/svg+xml\"){{return _f.arrayBuffer().then(_b=>({{inlineData:new Uint8Array(_b),mimeType:_f.type||\"image/png\"}}));}}return {callee}(_f,1048576,1024);}})({arg0})"
+                    "((_f)=>{{if(_f&&typeof _f.arrayBuffer===\"function\"&&String(_f.type||\"\").toLowerCase()!==\"image/svg+xml\"){{return _f.arrayBuffer().then(_b=>({{inlineData:new Uint8Array(_b),mimeType:_f.type||\"image/png\"}}));}}return {callee}(_f,{orig_max_bytes},{orig_max_side});}})({arg0})"
                 )
             }
             SiteKind::DataUrl => {
@@ -319,7 +326,7 @@ pub fn collect_edits_from_program(
                 let (a1s, a1e) = site.arg1_span.context("无损粘贴 dataUrl 位点缺少 MIME 参数")?;
                 let arg1 = &source[a1s..a1e];
                 format!(
-                    "((_u,_m)=>{{var _r=typeof _u===\"string\"&&/^data:([^;,]+);base64,(.+)$/.exec(_u);if(_r&&_r[1].toLowerCase()!==\"image/svg+xml\"){{var _s=atob(_r[2]),_a=new Uint8Array(_s.length);for(var _i=0;_i<_s.length;_i++)_a[_i]=_s.charCodeAt(_i);return Promise.resolve({{inlineData:_a,mimeType:_r[1]||_m||\"image/png\"}});}}return {callee}(_u,_m,1048576,1024);}})({arg0},{arg1})"
+                    "((_u,_m)=>{{var _r=typeof _u===\"string\"&&/^data:([^;,]+);base64,(.+)$/.exec(_u);if(_r&&_r[1].toLowerCase()!==\"image/svg+xml\"){{var _s=atob(_r[2]),_a=new Uint8Array(_s.length);for(var _i=0;_i<_s.length;_i++)_a[_i]=_s.charCodeAt(_i);return Promise.resolve({{inlineData:_a,mimeType:_r[1]||_m||\"image/png\"}});}}return {callee}(_u,_m,{orig_max_bytes},{orig_max_side});}})({arg0},{arg1})"
                 )
             }
         };
@@ -345,9 +352,8 @@ pub fn collect_edits_from_program(
     })
 }
 
-/// Rewrite frontend `1048576 / 1024` image compression calls inside `main.js` via `oxc_parser` AST
-/// so PNG/JPEG/WebP/GIF pass through raw bytes losslessly (keeping SVG -> PNG and 320px thumbnails intact).
-/// Immediately re-parses patched code to guarantee zero syntax errors.
+/// 通过 `oxc_parser` AST 改写 `main.js` 中的全图前端压缩调用点（`1048576 / 1024` 与 2.42+ `3932160 / 2000`），
+/// 使 PNG/JPEG/WebP/GIF 原字节直通，同时保留 SVG 转 PNG 与 320px 缩略图。回写前强制重新解析校验零语法错误。
 pub fn patch_main_js(source: &str) -> Result<(String, LosslessUiStats)> {
     if source.contains(UI_MARKER) || source.contains(LEGACY_UI_MARKER) {
         return Ok((
@@ -419,6 +425,8 @@ struct CompressSite {
     arg0_start: usize,
     arg0_end: usize,
     arg1_span: Option<(usize, usize)>,
+    max_bytes_span: (usize, usize),
+    max_side_span: (usize, usize),
 }
 
 struct SiteFinder {
@@ -429,10 +437,15 @@ impl<'a> Visit<'a> for SiteFinder {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(kind) = classify_compress_call(call) {
             let arg0_span = call.arguments[0].as_expression().unwrap().span();
-            let arg1_span = matches!(kind, SiteKind::DataUrl).then(|| {
-                let sp = call.arguments[1].as_expression().unwrap().span();
-                (sp.start as usize, sp.end as usize)
-            });
+            let (arg1_span, bytes_arg_idx, side_arg_idx) = match kind {
+                SiteKind::File => (None, 1, 2),
+                SiteKind::DataUrl => {
+                    let sp = call.arguments[1].as_expression().unwrap().span();
+                    (Some((sp.start as usize, sp.end as usize)), 2, 3)
+                }
+            };
+            let bytes_sp = call.arguments[bytes_arg_idx].as_expression().unwrap().span();
+            let side_sp = call.arguments[side_arg_idx].as_expression().unwrap().span();
             let callee_span = call.callee.span();
             self.sites.push(CompressSite {
                 kind,
@@ -443,6 +456,8 @@ impl<'a> Visit<'a> for SiteFinder {
                 arg0_start: arg0_span.start as usize,
                 arg0_end: arg0_span.end as usize,
                 arg1_span,
+                max_bytes_span: (bytes_sp.start as usize, bytes_sp.end as usize),
+                max_side_span: (side_sp.start as usize, side_sp.end as usize),
             });
             return;
         }
@@ -463,22 +478,27 @@ fn classify_compress_call(call: &CallExpression<'_>) -> Option<SiteKind> {
     }
     match call.arguments.as_slice() {
         [a0, a1, a2]
-            if a0.as_expression().is_some()
-                && is_numeric_arg(a1, FRONTEND_MAX_BYTES)
-                && is_numeric_arg(a2, FRONTEND_MAX_SIDE) =>
+            if a0.as_expression().is_some() && is_full_image_profile(a1, a2) =>
         {
             Some(SiteKind::File)
         }
         [a0, a1, a2, a3]
             if a0.as_expression().is_some()
                 && a1.as_expression().is_some()
-                && is_numeric_arg(a2, FRONTEND_MAX_BYTES)
-                && is_numeric_arg(a3, FRONTEND_MAX_SIDE) =>
+                && is_full_image_profile(a2, a3) =>
         {
             Some(SiteKind::DataUrl)
         }
         _ => None,
     }
+}
+
+fn is_full_image_profile(bytes_arg: &Argument<'_>, side_arg: &Argument<'_>) -> bool {
+    FRONTEND_FULL_IMAGE_PROFILES
+        .iter()
+        .any(|&(max_bytes, max_side)| {
+            is_numeric_arg(bytes_arg, max_bytes) && is_numeric_arg(side_arg, max_side)
+        })
 }
 
 fn is_numeric_arg(arg: &Argument<'_>, expected: f64) -> bool {
@@ -535,26 +555,32 @@ mod tests {
         let src = r#"
 async function run(file, url, mime) {
   const main = await oEb(file, 1048576, 1024);
+  const main242 = await l2b(file, 3932160, 2E3);
   const thumb = await oEb(file, 10240, 320);
+  const thumb242 = await l2b(file, 10240, 320);
   const data = await iQ(url, "image/png", 1048576, 1024);
   const dataDyn = await aN(url, mime, 1048576, 1024);
+  const data242 = await rO(url, mime, 3932160, 2E3);
   const dataThumb = await iQ(url, "image/png", 10240, 320);
   const dataDynThumb = await aN(url, mime, 10240, 320);
-  return { main, thumb, data, dataDyn, dataThumb, dataDynThumb };
+  return { main, main242, thumb, thumb242, data, dataDyn, data242, dataThumb, dataDynThumb };
 }
 "#;
         let (patched, stats) = patch_main_js(src).unwrap();
-        assert_eq!(stats.file_sites, 1);
-        assert_eq!(stats.data_url_sites, 2);
+        assert_eq!(stats.file_sites, 2);
+        assert_eq!(stats.data_url_sites, 3);
         assert!(!stats.already_patched);
         assert!(patched.contains(UI_MARKER));
         assert!(patched.contains("oEb(file, 10240, 320)"));
+        assert!(patched.contains("l2b(file, 10240, 320)"));
         assert!(patched.contains(r#"iQ(url, "image/png", 10240, 320)"#));
         assert!(patched.contains("aN(url, mime, 10240, 320)"));
+        assert!(patched.contains("l2b(_f,3932160,2E3)"));
+        assert!(patched.contains("rO(_u,_m,3932160,2E3)"));
         assert!(patched.contains("(url,mime)"));
         assert!(patched.contains("image/svg+xml"));
 
-        // Second call is idempotent
+        // 二次调用保持幂等
         let (patched2, stats2) = patch_main_js(&patched).unwrap();
         assert!(stats2.already_patched);
         assert_eq!(patched2, patched);
