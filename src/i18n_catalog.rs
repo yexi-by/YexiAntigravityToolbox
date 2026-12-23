@@ -40,8 +40,8 @@ impl I18nCatalogStats {
     }
 }
 
-/// Locate the i18n bootstrap options object `{ enabled: <expr>, appConfigLocale: <expr> }`
-/// inside `main.js` and emit AST span edits forcing `enabled: !0` and `appConfigLocale: "zh-CN"`.
+/// 在 `main.js` 中定位 i18n 启动配置对象 `{ enabled: <expr>, appConfigLocale: <expr>[, autoSwitchMode: <expr>] }`，
+/// 发出 AST 区间替换，将其固定为 `enabled: !0`、`appConfigLocale: "zh-CN"`（若含 2.43+ `autoSwitchMode` 则置为 `"immediate"`）。
 pub fn collect_locale_activation_edits(program: &Program<'_>) -> (Vec<TextEdit>, usize) {
     struct Finder {
         edits: Vec<TextEdit>,
@@ -52,6 +52,7 @@ pub fn collect_locale_activation_edits(program: &Program<'_>) -> (Vec<TextEdit>,
         fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
             let mut enabled_span: Option<(usize, usize)> = None;
             let mut locale_span: Option<(usize, usize)> = None;
+            let mut auto_switch_span: Option<(usize, usize)> = None;
             for pk in &obj.properties {
                 let ObjectPropertyKind::ObjectProperty(p) = pk else {
                     continue;
@@ -66,12 +67,18 @@ pub fn collect_locale_activation_edits(program: &Program<'_>) -> (Vec<TextEdit>,
                 match key {
                     "enabled" => enabled_span = Some((sp.start as usize, sp.end as usize)),
                     "appConfigLocale" => locale_span = Some((sp.start as usize, sp.end as usize)),
+                    "autoSwitchMode" => {
+                        auto_switch_span = Some((sp.start as usize, sp.end as usize))
+                    }
                     _ => {}
                 }
             }
             if let (Some((es, ee)), Some((ls, le))) = (enabled_span, locale_span) {
                 self.edits.push((es, ee, "!0".to_string()));
                 self.edits.push((ls, le, "\"zh-CN\"".to_string()));
+                if let Some((as_, ae)) = auto_switch_span {
+                    self.edits.push((as_, ae, "\"immediate\"".to_string()));
+                }
                 self.sites += 1;
                 return;
             }
@@ -338,6 +345,28 @@ mod tests {
         assert_eq!(
             out,
             r#"const x = dRe({enabled:!0,appConfigLocale:"zh-CN"});"#
+        );
+
+        // 2.43+ 包含 storageService 与 autoSwitchMode:"post_tos" 时同步改写为 "immediate"
+        let src_243 = r#"let ua=q7e({enabled:fa,storageService:aa(),appConfigLocale:window.__APP_CONFIG__?.locale||void 0,autoSwitchMode:"post_tos"});"#;
+        let alloc2 = Allocator::default();
+        let parsed2 = Parser::new(&alloc2, src_243, SourceType::cjs()).parse();
+        assert!(!parsed2.fatal_error && parsed2.diagnostics.is_empty());
+        let (mut edits2, sites2) = collect_locale_activation_edits(&parsed2.program);
+        assert_eq!(sites2, 1);
+        assert_eq!(edits2.len(), 3);
+        edits2.sort_by_key(|e| e.0);
+        let mut out2 = String::new();
+        let mut cursor2 = 0;
+        for (s, e, r) in edits2 {
+            out2.push_str(&src_243[cursor2..s]);
+            out2.push_str(&r);
+            cursor2 = e;
+        }
+        out2.push_str(&src_243[cursor2..]);
+        assert_eq!(
+            out2,
+            r#"let ua=q7e({enabled:!0,storageService:aa(),appConfigLocale:"zh-CN",autoSwitchMode:"immediate"});"#
         );
     }
 
