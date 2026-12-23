@@ -47,10 +47,11 @@ python android-rro/scripts/extract.py --base-apk base.apk --zh-apk split_config.
 
 ## 手动刷入与卸载
 
-1. 将构建产物 `YexiAntigravityZhRRO-ksu.zip` 传至手机/平板，在 **KernelSU 管理器**（或 Magisk）的「模块 → 安装」中刷入，**重启设备**即可生效。
-2. 确认生效状态（ADB Shell）：
+1. 将构建产物 `YexiAntigravityZhRRO-ksu.zip` 传至手机/平板，在 **KernelSU 管理器**（或 Magisk）的「模块 → 安装」中刷入，**重启设备**即可加载 RRO。
+2. **KernelSU 必做一步（关闭目标应用的模块卸载）**：KernelSU 默认对非 Root 应用开启「卸载模块（Umount modules）」，会导致 Antigravity 进程自己的挂载命名空间看不到 `/product/overlay/YexiAntigravityZhOverlay.apk`。打开 **KernelSU 管理器 → 超级用户 → Google Antigravity**，保持**不授予 Root**，切换到**自定义配置**并将 **「卸载模块 / Umount modules」关闭**，然后重启 Antigravity 进程即可生效（无需重启设备）。
+3. 确认生效状态（ADB Shell）：
    ```sh
    su -c "cmd overlay list com.google.android.apps.antigravity"
    ```
    看到 `[x] com.yexi.antigravity.overlay.zh` 即已激活。
-3. 卸载：在 KernelSU 管理器中移除 `Yexi Antigravity 简体中文汉化 (RRO)` 并重启设备即可彻底恢复原版。
+4. 卸载：在 KernelSU 管理器中移除 `Yexi Antigravity 简体中文汉化 (RRO)` 并重启设备即可彻底恢复原版。
