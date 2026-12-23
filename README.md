@@ -261,4 +261,10 @@ cargo build --release
 
 ---
 
+## Android 移动端汉化模块（KernelSU RRO）
+
+仓内 [android-rro/](android-rro/README.md) 另提供适用于已 Root（KernelSU / Magisk）Android 14～16 手机/平板端官方 **Google Antigravity**（`com.google.android.apps.antigravity`）的原生 RRO 简体中文汉化模块，不改动原版 APK 与签名，内置 1,506 条业务词条（1,490 字符串 + 16 复数资源）及一键编译打包脚本，详见 [android-rro/README.md](android-rro/README.md)。
+
+---
+
 本项目基于 [MIT 许可证](LICENSE) 开源。

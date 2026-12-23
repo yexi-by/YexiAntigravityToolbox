@@ -1,0 +1,6 @@
+id=yexi_antigravity_zh_rro
+name=Yexi Antigravity 简体中文汉化 (RRO)
+version=v1.0.0
+versionCode=100
+author=yexi
+description=通过 Android 原生 RRO（运行时资源覆盖）为 Google Antigravity 移动端提供简体中文界面，不修改原版 APK 与数字签名，适配 2026.12.18+。
