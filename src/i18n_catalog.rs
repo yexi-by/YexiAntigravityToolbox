@@ -41,7 +41,9 @@ impl I18nCatalogStats {
 }
 
 /// 在 `main.js` 中定位 i18n 启动配置对象 `{ enabled: <expr>, appConfigLocale: <expr>[, autoSwitchMode: <expr>] }`，
-/// 发出 AST 区间替换，将其固定为 `enabled: !0`、`appConfigLocale: "zh-CN"`（若含 2.43+ `autoSwitchMode` 则置为 `"immediate"`）。
+/// 发出 AST 区间替换，将其固定为 `enabled: !0`、`appConfigLocale: "zh-CN"`（若含 2.43+ `autoSwitchMode` 则置为 `"immediate"`）；
+/// 同时针对 2.43+ 的响应式 i18n 控制器对象（含 `supportedLocales`/`setLocale`/`setEnabled`/`getLocaleSnapshot`），
+/// 锁定 `setEnabled` 与 `setAutoSwitchReady` 为空操作 Promise，防止 Mendel `enable-i18n` 实验回调或登录态守卫在运行期回退为英文。
 pub fn collect_locale_activation_edits(program: &Program<'_>) -> (Vec<TextEdit>, usize) {
     struct Finder {
         edits: Vec<TextEdit>,
@@ -53,22 +55,39 @@ pub fn collect_locale_activation_edits(program: &Program<'_>) -> (Vec<TextEdit>,
             let mut enabled_span: Option<(usize, usize)> = None;
             let mut locale_span: Option<(usize, usize)> = None;
             let mut auto_switch_span: Option<(usize, usize)> = None;
+
+            let mut has_supported_locales = false;
+            let mut has_set_locale = false;
+            let mut has_get_locale_snapshot = false;
+            let mut set_enabled_span: Option<(usize, usize)> = None;
+            let mut set_auto_switch_ready_span: Option<(usize, usize)> = None;
+
             for pk in &obj.properties {
                 let ObjectPropertyKind::ObjectProperty(p) = pk else {
                     continue;
                 };
-                if p.shorthand {
-                    continue;
-                }
                 let Some(key) = prop_key_name(&p.key) else {
                     continue;
                 };
+                match key {
+                    "supportedLocales" => has_supported_locales = true,
+                    "setLocale" => has_set_locale = true,
+                    "getLocaleSnapshot" => has_get_locale_snapshot = true,
+                    _ => {}
+                }
+                if p.shorthand {
+                    continue;
+                }
                 let sp = p.value.span();
                 match key {
                     "enabled" => enabled_span = Some((sp.start as usize, sp.end as usize)),
                     "appConfigLocale" => locale_span = Some((sp.start as usize, sp.end as usize)),
                     "autoSwitchMode" => {
                         auto_switch_span = Some((sp.start as usize, sp.end as usize))
+                    }
+                    "setEnabled" => set_enabled_span = Some((sp.start as usize, sp.end as usize)),
+                    "setAutoSwitchReady" => {
+                        set_auto_switch_ready_span = Some((sp.start as usize, sp.end as usize))
                     }
                     _ => {}
                 }
@@ -80,6 +99,19 @@ pub fn collect_locale_activation_edits(program: &Program<'_>) -> (Vec<TextEdit>,
                     self.edits.push((as_, ae, "\"immediate\"".to_string()));
                 }
                 self.sites += 1;
+                return;
+            }
+            if has_supported_locales
+                && has_set_locale
+                && has_get_locale_snapshot
+                && let Some((ss, se)) = set_enabled_span
+            {
+                self.edits
+                    .push((ss, se, "()=>Promise.resolve(!1)".to_string()));
+                if let Some((rs, re)) = set_auto_switch_ready_span {
+                    self.edits
+                        .push((rs, re, "()=>Promise.resolve(!1)".to_string()));
+                }
                 return;
             }
             walk::walk_object_expression(self, obj);
@@ -367,6 +399,28 @@ mod tests {
         assert_eq!(
             out2,
             r#"let ua=q7e({enabled:!0,storageService:aa(),appConfigLocale:"zh-CN",autoSwitchMode:"immediate"});"#
+        );
+
+        // 2.43.1+ 响应式控制器对象锁定 setEnabled / setAutoSwitchReady，防止 Mendel 回退英文
+        let src_ctrl = r#"function p6e(){return{get locale(){return F.locale},supportedLocales:d,ready:P,setLocale:F.setLocale,setEnabled:async(Q,R)=>F.setEnabled(Q,R??O),setAutoSwitchReady:F.setAutoSwitchReady,subscribe:F.subscribe,getLocaleSnapshot:F.getSnapshot,dispose:F.dispose};}"#;
+        let alloc3 = Allocator::default();
+        let parsed3 = Parser::new(&alloc3, src_ctrl, SourceType::cjs()).parse();
+        assert!(!parsed3.fatal_error && parsed3.diagnostics.is_empty());
+        let (mut edits3, sites3) = collect_locale_activation_edits(&parsed3.program);
+        assert_eq!(sites3, 0);
+        assert_eq!(edits3.len(), 2);
+        edits3.sort_by_key(|e| e.0);
+        let mut out3 = String::new();
+        let mut cursor3 = 0;
+        for (s, e, r) in edits3 {
+            out3.push_str(&src_ctrl[cursor3..s]);
+            out3.push_str(&r);
+            cursor3 = e;
+        }
+        out3.push_str(&src_ctrl[cursor3..]);
+        assert_eq!(
+            out3,
+            r#"function p6e(){return{get locale(){return F.locale},supportedLocales:d,ready:P,setLocale:F.setLocale,setEnabled:()=>Promise.resolve(!1),setAutoSwitchReady:()=>Promise.resolve(!1),subscribe:F.subscribe,getLocaleSnapshot:F.getSnapshot,dispose:F.dispose};}"#
         );
     }
 
